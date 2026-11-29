@@ -1,0 +1,3 @@
+Il2CppDumper.exe (AndnixSH fork 3.2.1 of Perfare's Il2CppDumper, MIT licensed) is embedded
+unchanged and is only run when the "Extract the C# code" option is turned on.
+https://github.com/Perfare/Il2CppDumper
