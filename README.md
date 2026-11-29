@@ -8,8 +8,8 @@
   <img src="https://gilla-stat-tiles.wannabeweirdguy.workers.dev/repo/il2cpp-metadata-decryptor/views.svg" alt="Views" height="68">
 </p>
 
-## $\color{#FF6A1C}{	extsf{About}}$
+## $\color{#FF6A1C}{\textsf{About}}$
 
 Decrypt protected Unity IL2CPP `global-metadata.dat` straight from an APK.
 
-Made by $\color{#FF6A1C}{	extsf{Stripes}}$. $\color{#FF6A1C}{	extsf{Open Source The World}}$
+Made by $\color{#FF6A1C}{\textsf{Stripes}}$. $\color{#FF6A1C}{\textsf{Open Source The World}}$
