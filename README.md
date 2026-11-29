@@ -58,6 +58,6 @@ The source is Rust with egui. [HANDOFF.md](HANDOFF.md) explains the protection s
 
 ## $\color{#FF6A1C}{\textsf{Notes}}$
 
-Use this on games you own or have permission to mod. Il2CppDumper (AndnixSH fork of Perfare's Il2CppDumper, MIT) is bundled unchanged, see [assets/NOTICE.txt](assets/NOTICE.txt).
+Il2CppDumper (AndnixSH fork of Perfare's Il2CppDumper, MIT) is bundled unchanged, see [assets/NOTICE.txt](assets/NOTICE.txt).
 
 Made by $\color{#FF6A1C}{\textsf{Stripes}}$. $\color{#FF6A1C}{\textsf{Open Source The World}}$
