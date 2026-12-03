@@ -67,6 +67,14 @@ pub fn run(apk: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result
 }
 
 pub fn run_to(apk: &Path, out_root: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result<Outcome, String> {
+    // Damaged game files can make a parser panic; report it instead of leaving the UI waiting forever.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(apk, out_root, opts, prog))).unwrap_or_else(|p| {
+        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        Err(format!("This game's files look damaged or use a layout this tool doesn't understand. ({why})"))
+    })
+}
+
+fn job(apk: &Path, out_root: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result<Outcome, String> {
     let code = opts.csharp && opts.code;
     // share of the bar: decrypting, the dumper, the decompile
     let (a, b) = if code { (0.03, 0.10) } else if opts.csharp { (0.30, 1.0) } else { (1.0, 1.0) };

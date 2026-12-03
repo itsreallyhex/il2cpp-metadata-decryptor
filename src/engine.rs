@@ -743,7 +743,9 @@ pub fn decrypt(apk: &Path, out_root: &Path, prog: Prog) -> Result<PathBuf, Strin
     }
 
     let unity_version = find_unity_version(&mut zip);
-    let native = native_decrypt(&mut zip, &enc, unity_version, prog);
+    // The native path indexes the library unchecked; an odd one should still get the generic attacks below.
+    let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| native_decrypt(&mut zip, &enc, unity_version, prog)))
+        .unwrap_or_else(|_| Err("libil2cpp.so looks damaged or uses a layout this tool doesn't understand.".into()));
     let (out, how) = match native {
         Ok(o) => (o, "the game's own loader".to_string()),
         Err(e) => {

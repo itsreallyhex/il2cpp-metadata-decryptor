@@ -55,6 +55,7 @@ Not covered: per-game custom loaders other than the xorshift family (each needs 
 ## Known limits
 - Unity versions outside those two are mapped by the table above but untested (6000.5.0 alphas/betas -> 104/105 are unverified; 6000.5.x final uses 107 because that's what 6000.5.2f1 needed even though Il2CppDumper's own table says 106).
 - Only `lib/arm64-v8a/libil2cpp.so`. A different protector (e.g. Gilla-472349's) is untested and reports "doesn't use the protection this tool knows".
+- A library the native path can't read (damaged, or a shape the parser doesn't expect) counts as an unrecognised loader, so the generic fallback still runs. Any other crash during a job ends on the error screen (`ERR` in `--cli`) instead of a stuck progress bar.
 - A gap of up to 7 bytes between tables is accepted (gta-vr has one 4-byte gap); anything bigger means the layout wasn't recovered and the app refuses.
 - If the metadata is already plain it is copied unchanged.
 
