@@ -434,7 +434,23 @@ impl App {
             ui.add_space(4.0);
             divider(ui);
             ui.add_space(10.0);
-            row(ui, "Saves to", &short_path(&backend::output_dir()));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Saves to").size(14.0).color(SUB));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let out = backend::output_dir();
+                    let link = ui.add(egui::Label::new(RichText::new(short_path(&out)).size(13.0).color(ACCENT)).sense(Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{}\nClick to choose another folder", out.display()));
+                    if link.clicked() {
+                        if let Some(d) = rfd::FileDialog::new().set_directory(&out).pick_folder() {
+                            if let Err(e) = backend::set_output_dir(&d) {
+                                self.error = format!("Couldn't remember that folder: {e}");
+                                self.screen = Screen::Error;
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -620,14 +636,17 @@ fn row(ui: &mut egui::Ui, k: &str, v: &str) {
     });
 }
 
-/// Replace the home folder with ~ so paths fit on one line.
+/// Replace the home folder with ~ and keep only the end of long paths so they fit on one line.
 fn short_path(p: &std::path::Path) -> String {
-    let s = p.display().to_string();
+    let mut s = p.display().to_string();
     if let Some(h) = dirs::home_dir() {
-        let h = h.display().to_string();
-        if let Some(rest) = s.strip_prefix(&h) {
-            return format!("~{rest}");
+        if let Some(rest) = s.strip_prefix(&h.display().to_string()) {
+            s = format!("~{rest}");
         }
+    }
+    let n = s.chars().count();
+    if n > 46 {
+        s = format!("…{}", s.chars().skip(n - 45).collect::<String>());
     }
     s
 }

@@ -47,18 +47,31 @@ pub fn steps(csharp: bool, code: bool) -> Vec<&'static str> {
         "Read its keys and layout",
         "Decrypt the tables",
         "Check the result",
-        "Save to the Desktop",
+        "Save the result",
     ];
     if csharp { v.push("Extract the C# declarations"); }
     if csharp && code { v.push("Decompile the game's code"); }
     v
 }
 
-/// Desktop\Decrypted Metadata
+/// The folder picked in the app, else Desktop\Decrypted Metadata.
 pub fn output_dir() -> PathBuf {
-    dirs::desktop_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Desktop"))
-        .join("Decrypted Metadata")
+    // A picked folder that's gone (e.g. an unplugged drive) falls back to the default.
+    std::fs::read_to_string(saved_output()).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir()).unwrap_or_else(|| {
+        dirs::desktop_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Desktop"))
+            .join("Decrypted Metadata")
+    })
+}
+
+pub fn set_output_dir(dir: &Path) -> std::io::Result<()> {
+    let f = saved_output();
+    std::fs::create_dir_all(f.parent().unwrap())?;
+    std::fs::write(f, dir.to_string_lossy().as_bytes())
+}
+
+fn saved_output() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("MetadataDecryptor").join("output_dir.txt")
 }
 
 /// The whole job. `prog` receives (step index, overall fraction, text).

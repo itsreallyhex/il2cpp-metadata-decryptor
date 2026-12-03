@@ -764,7 +764,7 @@ pub fn decrypt(apk: &Path, out_root: &Path, prog: Prog) -> Result<PathBuf, Strin
         }
     };
     let _ = how;
-    prog(6, 0.95, "Saving to the Desktop");
+    prog(6, 0.95, "Saving the result");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("Couldn't create the folder: {e}"))?;
     std::fs::write(&out_file, &out).map_err(|e| format!("Couldn't save the file: {e}"))?;
     prog(6, 1.0, "Finished");

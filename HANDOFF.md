@@ -3,6 +3,7 @@
 Rust/egui app. Drop an APK, get `Desktop\Decrypted Metadata\<apk name>\global-metadata.dat`
 (a standard metadata file that Il2CppDumper-AndnixSH reads). **Done and tested on Gilla-462973.apk.**
 Decrypting doesn't need Ghidra; only the optional method-bodies stage does.
+Clicking the "Saves to" folder on the main screen picks another output folder; it is kept in `%LOCALAPPDATA%\MetadataDecryptor\output_dir.txt` and ignored if that folder no longer exists.
 
 - `src/main.rs`: UI only.  `src/backend.rs`: thread + events.  `src/engine.rs`: the decryptor.
 - `re/`: Python scripts used to work the scheme out (capstone needed; they expect the APK's libs in `re/work`).
