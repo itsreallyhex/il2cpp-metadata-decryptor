@@ -38,6 +38,18 @@ pub enum Event {
     Failed(String),
 }
 
+/// File types the app opens: an APK, or a bundle of split APKs.
+pub const INPUTS: [&str; 4] = ["apk", "xapk", "apks", "apkm"];
+
+/// Deleted when the job ends, however it ends.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The steps shown while an APK is processed.
 pub fn steps(csharp: bool, code: bool) -> Vec<&'static str> {
     let mut v = vec![
@@ -88,6 +100,15 @@ pub fn run_to(apk: &Path, out_root: &Path, opts: Options, prog: &dyn Fn(usize, f
 }
 
 fn job(apk: &Path, out_root: &Path, opts: Options, prog: &dyn Fn(usize, f32, &str)) -> Result<Outcome, String> {
+    let (tmp, merged);
+    let apk = if apk.extension().is_some_and(|e| !e.eq_ignore_ascii_case("apk")) {
+        tmp = TempDir(std::env::temp_dir().join("MetadataDecryptor-bundle"));
+        prog(0, 0.0, "Unpacking the bundle");
+        merged = engine::unbundle(apk, &tmp.0)?;
+        merged.as_path()
+    } else {
+        apk
+    };
     let code = opts.csharp && opts.code;
     // share of the bar: decrypting, the dumper, the decompile
     let (a, b) = if code { (0.03, 0.10) } else if opts.csharp { (0.30, 1.0) } else { (1.0, 1.0) };

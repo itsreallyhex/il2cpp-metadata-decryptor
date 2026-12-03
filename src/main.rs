@@ -288,10 +288,10 @@ impl eframe::App for App {
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if let Some(p) = dropped.into_iter().next() {
             if matches!(self.screen, Screen::Ready | Screen::Done | Screen::Error) {
-                if p.extension().map(|e| e.eq_ignore_ascii_case("apk")).unwrap_or(false) {
+                if p.extension().is_some_and(|e| backend::INPUTS.iter().any(|x| e.eq_ignore_ascii_case(x))) {
                     self.start_decrypt(p);
                 } else {
-                    self.error = "That isn't an .apk file.".into();
+                    self.error = "That isn't an APK or an app bundle (.apk, .xapk, .apks, .apkm).".into();
                     self.screen = Screen::Error;
                 }
             }
@@ -411,7 +411,7 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.clicked() {
-            if let Some(f) = rfd::FileDialog::new().add_filter("Android app", &["apk"]).pick_file() {
+            if let Some(f) = rfd::FileDialog::new().add_filter("Android app", &backend::INPUTS).pick_file() {
                 self.start_decrypt(f);
             }
         }

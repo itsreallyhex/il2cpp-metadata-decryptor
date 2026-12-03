@@ -4,6 +4,7 @@ Rust/egui app. Drop an APK, get `Desktop\Decrypted Metadata\<apk name>\global-me
 (a standard metadata file that Il2CppDumper-AndnixSH reads). **Done and tested on Gilla-462973.apk.**
 Decrypting doesn't need Ghidra; only the optional method-bodies stage does.
 Clicking the "Saves to" folder on the main screen picks another output folder; it is kept in `%LOCALAPPDATA%\MetadataDecryptor\output_dir.txt` and ignored if that folder no longer exists.
+App bundles (`.xapk`, `.apks`, `.apkm`) are merged first (`engine::unbundle`): the entries the tool reads (metadata, globalgamemanagers, arm64 libs, dex) are copied out of every split APK into one temporary APK in `%TEMP%\MetadataDecryptor-bundle`, deleted when the job ends.
 
 - `src/main.rs`: UI only.  `src/backend.rs`: thread + events.  `src/engine.rs`: the decryptor.
 - `re/`: Python scripts used to work the scheme out (capstone needed; they expect the APK's libs in `re/work`).
@@ -36,7 +37,7 @@ Test switches: `--cli <apk> <out> --cs [--scripts]`, `--apk <apk> --cs --shot ou
 Sub-switch under "Extract the C# code", on by default. dump.cs only has declarations: an IL2CPP game holds no C#, its methods are ARM machine code. This stage decompiles the game's own assemblies (Assembly-CSharp, Assembly-CSharp-firstpass) and writes `C#\Code\<Namespace>\<Class>.cs`: the dump.cs declarations with every method body filled in. Bodies are cleaned Ghidra pseudo-code (typed fields, real method names, string literals inlined), not original C#.
 - Needs Ghidra and a JDK 21+ on the PC (`find_ghidra` / `find_jdk` search the usual places; nothing is downloaded). Missing tools give a warning on the done screen; dump.cs is still written.
 - `layouts.rs`: struct layouts from il2cpp.h with offsets from dump.cs, and the game method list. `assets/ghidra/Il2CppPrep.java` + `Il2CppCode.java`: the Ghidra pre/post scripts (name + type everything, decompile game methods in parallel into `_code.txt`). `units.rs`: cleanup (lazy-init, cctor, null/bounds check blocks removed; runtime helpers recognised by shape) and the per-class files. Generic methods show their first compiled instance.
-- All big temporary data (library, script.json, il2cpp.h, Ghidra project, Ghidra's TEMP and cache) goes to `<roomiest fixed drive>:\MetadataDecryptorWork` and is deleted afterwards. Ghidra's TEMP must be redirected: left on a full C: it dies after an hour with "not enough space on the disk".
+- All big temporary data (library, script.json, il2cpp.h, Ghidra project, Ghidra's TEMP and cache) goes to `<roomiest fixed drive the app can write to>:\MetadataDecryptorWork` and is deleted afterwards. Ghidra's TEMP must be redirected: left on a full C: it dies after an hour with "not enough space on the disk".
 - `units.rs` details: wrapped statements are joined back onto one line first. Runtime helpers are found by the shape of their calls, not by address (class init, metadata init, GC write barrier, the null / bounds / invalid-cast throwers, object and array allocation, interface lookup, boxing); blocks that only do that bookkeeping are dropped. Then cosmetics: `->` to `.`, `Class__Method(` to `Class.Method(`, `X_TypeInfo->static_fields->F` to `X.F`, `arr->m_Items[i]` to `arr[i]`, `__this` to `this`. Nested types (which dump.cs lists with no namespace) go in their outer type's file.
 - As soon as the script prints `Il2CppCode: done.` the app kills Ghidra. Left alone it re-analyses "changes made by post scripts" and saves the project, which took 1 h 50 min more on gta-vr for nothing.
 - Measured on gta-vr (250 MB library, 16 threads, 16 GB heap): analysis about 75 min, naming + decompile about 50 min, class files 5 s. 27,742 of 27,748 methods, 2,753 files, 34 MB.
@@ -59,6 +60,7 @@ Not covered: per-game custom loaders other than the xorshift family (each needs 
 - A library the native path can't read (damaged, or a shape the parser doesn't expect) counts as an unrecognised loader, so the generic fallback still runs. Any other crash during a job ends on the error screen (`ERR` in `--cli`) instead of a stuck progress bar.
 - A gap of up to 7 bytes between tables is accepted (gta-vr has one 4-byte gap); anything bigger means the layout wasn't recovered and the app refuses.
 - If the metadata is already plain it is copied unchanged.
+- In a bundle only the split APKs are read, not OBB files.
 
 ## Test switches
 - `--cli <apk> <out folder>`: no window, writes `<out>\cli_result.txt` and `cli_log.txt`.
