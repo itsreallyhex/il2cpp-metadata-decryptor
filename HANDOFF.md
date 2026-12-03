@@ -2,7 +2,7 @@
 
 Rust/egui app. Drop an APK, get `Desktop\Decrypted Metadata\<apk name>\global-metadata.dat`
 (a standard metadata file that Il2CppDumper-AndnixSH reads). **Done and tested on Gilla-462973.apk.**
-Ghidra is not needed, so the Ghidra check was removed.
+Decrypting doesn't need Ghidra; only the optional method-bodies stage does.
 
 - `src/main.rs`: UI only.  `src/backend.rs`: thread + events.  `src/engine.rs`: the decryptor.
 - `re/`: Python scripts used to work the scheme out (capstone needed; they expect the APK's libs in `re/work`).
@@ -34,12 +34,12 @@ Test switches: `--cli <apk> <out> --cs [--scripts]`, `--apk <apk> --cs --shot ou
 ## Method bodies option (`src/code.rs`, `src/layouts.rs`, `src/units.rs`)
 Sub-switch under "Extract the C# code", on by default. dump.cs only has declarations: an IL2CPP game holds no C#, its methods are ARM machine code. This stage decompiles the game's own assemblies (Assembly-CSharp, Assembly-CSharp-firstpass) and writes `C#\Code\<Namespace>\<Class>.cs`: the dump.cs declarations with every method body filled in. Bodies are cleaned Ghidra pseudo-code (typed fields, real method names, string literals inlined), not original C#.
 - Needs Ghidra and a JDK 21+ on the PC (`find_ghidra` / `find_jdk` search the usual places; nothing is downloaded). Missing tools give a warning on the done screen; dump.cs is still written.
-- `layouts.rs`: port of `Downloads\Gilla_dump\build_layouts.py` (struct layouts from il2cpp.h with offsets from dump.cs, game method list). `assets/ghidra/Il2CppPrep.java` + `Il2CppCode.java`: the Ghidra pre/post scripts (name + type everything, decompile game methods in parallel into `_code.txt`). `units.rs`: cleanup (lazy-init, cctor, null/bounds check blocks removed; runtime helpers recognised by shape) and the per-class files. Generic methods show their first compiled instance.
+- `layouts.rs`: struct layouts from il2cpp.h with offsets from dump.cs, and the game method list. `assets/ghidra/Il2CppPrep.java` + `Il2CppCode.java`: the Ghidra pre/post scripts (name + type everything, decompile game methods in parallel into `_code.txt`). `units.rs`: cleanup (lazy-init, cctor, null/bounds check blocks removed; runtime helpers recognised by shape) and the per-class files. Generic methods show their first compiled instance.
 - All big temporary data (library, script.json, il2cpp.h, Ghidra project, Ghidra's TEMP and cache) goes to `<roomiest fixed drive>:\MetadataDecryptorWork` and is deleted afterwards. Ghidra's TEMP must be redirected: left on a full C: it dies after an hour with "not enough space on the disk".
 - `units.rs` details: wrapped statements are joined back onto one line first. Runtime helpers are found by the shape of their calls, not by address (class init, metadata init, GC write barrier, the null / bounds / invalid-cast throwers, object and array allocation, interface lookup, boxing); blocks that only do that bookkeeping are dropped. Then cosmetics: `->` to `.`, `Class__Method(` to `Class.Method(`, `X_TypeInfo->static_fields->F` to `X.F`, `arr->m_Items[i]` to `arr[i]`, `__this` to `this`. Nested types (which dump.cs lists with no namespace) go in their outer type's file.
 - As soon as the script prints `Il2CppCode: done.` the app kills Ghidra. Left alone it re-analyses "changes made by post scripts" and saves the project, which took 1 h 50 min more on gta-vr for nothing.
 - Measured on gta-vr (250 MB library, 16 threads, 16 GB heap): analysis about 75 min, naming + decompile about 50 min, class files 5 s. 27,742 of 27,748 methods, 2,753 files, 34 MB.
-- Not done: turning the pseudo-code into real C# syntax (locals, gotos, casts stay C-like). `Downloads\Gilla_dump\translate.py` did that with an LLM per method; it is not wired in.
+- Not done: turning the pseudo-code into real C# syntax (locals, gotos, casts stay C-like). `translate/translate.py` does that with an LLM, one class file at a time (prompt in `translate/TRANSLATE.md`); it is not wired in.
 - Env for testing: `MD_WORK=<folder>` picks the work folder, `MD_KEEP_WORK=1` keeps it and reuses an analysed Ghidra project (only the decompile reruns).
 - Test switches: `--cli <apk> <out> --cs --code`, `--layouts <dumper out> <out> <version>`, `--units <dumper out> <dec folder> <libil2cpp.so> <out>`, `--screen working_code|done_code|done_warn_code`.
 - Metadata v104+ gets the moved Il2CppClass fields (CLASS_FIX); v39 uses il2cpp.h as is.
