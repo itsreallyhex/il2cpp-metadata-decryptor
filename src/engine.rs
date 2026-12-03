@@ -636,20 +636,26 @@ fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_ve
     keystream_xor(&mut hdr, ld.header_seed, &ld.header_sbox);
 
     struct T { off: i64, size: usize, count: u32, key: Option<(u64, Vec<u8>)> }
-    // Slots are 12 bytes: (count, offset, size) or (count, size, offset) depending on build.
-    let size_first = ld.sections.first().map(|s| s.size_field < s.off_field).unwrap_or(false);
+    // Each 12-byte slot holds offset, size and count, but their positions within the slot
+    // vary by build (seen: offset/size/count, count/offset/size, size/count/offset, ...).
+    // The encrypted sections give both the offset and size field numbers, so learn the
+    // slot-relative positions from them and apply the same layout to the plain tables,
+    // which give only the offset field. Any build whose slots disagree is rejected.
+    let bad = || "Unrecognised header layout.".to_string();
+    let Some(s0) = ld.sections.first() else { return Err(bad()) };
+    let (poff, psize) = (s0.off_field % 12, s0.size_field % 12);
+    if poff == psize || poff % 4 != 0 || psize % 4 != 0 { return Err(bad()); }
     let slot = |off_field: u32| -> Result<(u32, i32, i32), String> {
-        let b = if size_first { off_field.checked_sub(8) } else { off_field.checked_sub(4) };
-        let Some(b) = b.map(|b| b as usize) else { return Err("Unrecognised header layout.".into()) };
-        if b % 12 != 0 || b + 12 > hdr.len() {
-            return Err("Unrecognised header layout.".into());
-        }
-        let g = |o: usize| i32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
-        if size_first { Ok((g(b) as u32, g(b + 8), g(b + 4))) } else { Ok((g(b) as u32, g(b + 4), g(b + 8))) }
+        if off_field % 12 != poff { return Err(bad()); }
+        let b = off_field - poff;
+        let (size_field, count_field) = (b + psize, b + (12 - poff - psize));
+        if b as usize + 12 > hdr.len() { return Err(bad()); }
+        let g = |o: u32| i32::from_le_bytes(hdr[o as usize..o as usize + 4].try_into().unwrap());
+        Ok((g(count_field) as u32, g(off_field), g(size_field)))
     };
     let mut tabs: Vec<T> = Vec::new();
     for s in &ld.sections {
-        if (s.size_field < s.off_field) != size_first || s.size_field.abs_diff(s.off_field) != 4 { return Err("Unrecognised header layout.".into()); }
+        if s.off_field % 12 != poff || s.size_field % 12 != psize { return Err(bad()); }
         let (c, o, z) = slot(s.off_field)?;
         tabs.push(T { off: o as i64 + s.delta, size: z as usize, count: c, key: Some((s.seed, s.sbox.clone())) });
     }

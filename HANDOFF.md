@@ -11,7 +11,7 @@ Ghidra is not needed, so the Ghidra check was removed.
 The loader is the one function in `libil2cpp.so` containing 9 xorshift loops (`eor x,x,x,lsl #13`).
 - Keystream: xorshift64 (13, 7, 17); byte = SBOX[(((s>>16)&0xffff) ^ (s>>8) ^ (s>>24) ^ low32(prev step)) & 0xff].
 - Loop 1 decrypts the file name, loop 2 the 0x420-byte header, loops 3-9 seven tables. Each loop has its own seed; the S-box is a 256-byte table in .rodata.
-- The decrypted header is 88 slots of (count, offset, size). Only 32 are real; the rest are decoys. Every real offset is biased by a constant found in code (`real = field + delta`).
+- The decrypted header is 88 slots of 12 bytes holding count, offset and size (order varies by build, see below). Only 32 are real; the rest are decoys. Every real offset is biased by a constant found in code (`real = field + delta`).
 - 7 tables are encrypted (their fields and deltas are in the loader). The other 25 are plain; their deltas come from the accessor functions that load the header copy global.
 - Sorted by real offset, the 32 tables are exactly the standard table order, contiguous with 0-3 bytes of padding. The engine rebuilds `sanity, version, 32 x (offset, size, count)` + tables.
 
@@ -20,11 +20,12 @@ The loader is the one function in `libil2cpp.so` containing 9 xorshift loops (`e
 ## Header version (chosen from the Unity version in globalgamemanagers)
 Same ranges Il2CppDumper uses: <=6000.2 -> 31 (offset,size pairs); 6000.3 -> 33/35/38/39 (39 for 6000.3.0b1+); 6000.5 -> 104/105/107; 6000.6 -> 108; later 111.
 Versions >= 38 store (offset, size, count) triples. Builds 104-107 have an extra typeInlineArrays table; when it's empty nothing reads it, so the engine adds it back as an empty table.
-Slot layout in the encrypted header differs per build: (count, offset, size) on Gilla-462973 and (count, size, offset) on gta-vr; the engine detects it from the loader.
+Slot field order differs per build: (count, offset, size) on Gilla-462973, (count, size, offset) on gta-vr, and other orders on Gilla-476774 and Gilla-479020. The engine learns the offset and size positions from the encrypted tables' fields in the loader and applies them to every slot; a build whose slots disagree is refused with "Unrecognised header layout".
 
 ## Tested
 - Gilla-462973.apk (Unity 6000.5.2f1) -> v107, Il2CppDumper: 103 assemblies / 18,089 types.
 - gta-vr.apk (Unity 6000.3.12f1) -> v39, Il2CppDumper: 212 assemblies / 34,028 types, constants and strings read correctly.
+- Gilla-476774 and Gilla-479020 (Unity 6000.5.2f1, other slot orders) -> v107, Il2CppDumper: 102 assemblies / 18,412 and 18,442 types.
 
 ## C# option (`src/csharp.rs`)
 A switch on the main screen ("Extract the C# code", plus a sub-switch for the big IDA/Ghidra files). After decrypting, the embedded Il2CppDumper (`assets/Il2CppDumper.exe`, AndnixSH 3.2.1, MIT) is unpacked to `%LOCALAPPDATA%\MetadataDecryptor\tools\Il2CppDumper` and run on the decrypted metadata plus the APK's libil2cpp.so. Output goes to `<apk folder>\C#\` (dump.cs + DummyDll). If it fails (e.g. it can't find the code tables, or the .NET runtime is missing) the metadata is still saved and the done screen shows a warning. Needs the .NET 8+ runtime. Tested: Gilla-462973 (18,089 types) and gta-vr (34,028 types, 94 MB dump.cs) through the real window.
