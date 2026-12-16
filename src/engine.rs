@@ -20,6 +20,257 @@ const LIB_PATH: &str = "lib/arm64-v8a/libil2cpp.so";
 const META_PATH: &str = "assets/bin/Data/Managed/Metadata/global-metadata.dat";
 const SANITY: u32 = 0xFAB1_1BAF;
 
+// --------------------------------------------------------- GillaMetaWrap ----
+//
+// Gilla's newest builds (e.g. Gilla-495984-sealed) wrap global-metadata.dat in an
+// outer "GMW1" container handled at runtime by lib/arm64-v8a/libgmw.so, which binds
+// the key to the APK's signing certificate. Once peeled, the inner bytes are the same
+// xorshift-protected metadata this tool already decrypts, so GMW1 is just an extra
+// layer on top. The whole scheme is standard primitives (HMAC-SHA256 HKDF + chunked
+// ChaCha20-Poly1305); it was recovered from libgmw.so and verified byte-exact.
+//
+//   cert_der  = first X.509 cert in the APK Signature Scheme v2 block (id 0x7109871a)
+//   keyctx    = HKDF(salt = SHA256(cert_der), ikm = VM_SECRET, info "GillaMetaWrap cert-bind v1")
+//   session   = HKDF(salt = header[0x1c..0x34], ikm = keyctx, info "GillaMetaWrap v1")
+//   each 1 MiB chunk: ChaCha20-Poly1305, nonce 00000000|u32le(i)|00000000,
+//                     aad = header[0..52] | u32le(i) | u32le(0); then a final auth-only tag.
+//
+// VM_SECRET is a constant baked into libgmw.so (produced by an obfuscated byte-code VM
+// with no runtime input), recovered once by emulating that code. It is the same for every
+// build that ships this libgmw.so. If a future build changes it, GMW1 decryption will fail
+// with a tag error and the constant must be recovered again.
+pub mod gmw {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::{Aead, Payload}};
+    use std::io::{Read, Seek, SeekFrom};
+
+    pub const MAGIC: &[u8; 4] = b"GMW1";
+    const VM_SECRET: [u8; 32] = [
+        0x1d, 0xc6, 0x04, 0x87, 0xe6, 0xb6, 0x15, 0x57, 0x9b, 0xe9, 0x6b, 0x52, 0xea, 0x3c, 0xd9, 0xfa,
+        0xc6, 0xa1, 0x65, 0xcf, 0x45, 0xd5, 0x18, 0xe9, 0xfb, 0xd4, 0x3e, 0x30, 0x91, 0xec, 0xf4, 0x45,
+    ];
+    const INFO_CERT: &[u8] = b"GillaMetaWrap cert-bind v1";
+    const INFO_FILE: &[u8] = b"GillaMetaWrap v1";
+    const V2_ID: u32 = 0x7109_871a;
+    const V3_ID: u32 = 0xf053_68c0;
+    const HEADER_LEN: usize = 52;
+
+    /// What a GMW1 file needs to be rebuilt: its 52-byte header (which carries the
+    /// per-file salt) and the ChaCha key derived for it.
+    #[derive(Clone)]
+    pub struct Gmw1 {
+        pub header: Vec<u8>,
+        pub session: [u8; 32],
+    }
+
+    fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+        m.update(msg);
+        m.finalize().into_bytes().into()
+    }
+
+    /// HKDF-SHA256 for a single 32-byte output block (L = 32).
+    fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
+        let prk = hmac(salt, ikm);
+        let mut msg = info.to_vec();
+        msg.push(1);
+        hmac(&prk, &msg)
+    }
+
+    fn le_u32(b: &[u8], o: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+    }
+    fn le_u64(b: &[u8], o: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+    }
+
+    pub fn is_wrapped(enc: &[u8]) -> bool {
+        enc.len() >= HEADER_LEN && &enc[..4] == MAGIC
+    }
+
+    /// The first signing certificate (DER) from the APK's v2 (or v3) signing block.
+    pub fn signing_cert<R: Read + Seek>(r: &mut R) -> Result<Vec<u8>, String> {
+        let err = |_| "Couldn't read the APK's signing block.".to_string();
+        let size = r.seek(SeekFrom::End(0)).map_err(err)?;
+        let tail = size.min(65557);
+        r.seek(SeekFrom::Start(size - tail)).map_err(err)?;
+        let mut buf = vec![0u8; tail as usize];
+        r.read_exact(&mut buf).map_err(err)?;
+        let eocd = buf
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .ok_or("No end-of-central-directory record in the APK.")?;
+        let cd_off = le_u32(&buf, eocd + 16).ok_or("Truncated EOCD record.")? as u64;
+        if cd_off < 24 {
+            return Err("This APK has no signing block (unsigned?).".into());
+        }
+        r.seek(SeekFrom::Start(cd_off - 24)).map_err(err)?;
+        let mut foot = [0u8; 24];
+        r.read_exact(&mut foot).map_err(err)?;
+        if &foot[8..24] != b"APK Sig Block 42" {
+            return Err("This APK isn't signed with an APK Signature Scheme v2/v3 block.".into());
+        }
+        let blocksize = le_u64(&foot, 0).unwrap() as usize;
+        if blocksize < 24 || (cd_off as usize) < 8 + blocksize {
+            return Err("The APK signing block is malformed.".into());
+        }
+        let blk_start = cd_off as usize - 8 - blocksize;
+        r.seek(SeekFrom::Start((blk_start + 8) as u64)).map_err(err)?;
+        let mut pairs = vec![0u8; blocksize - 8 - 8 - 16];
+        r.read_exact(&mut pairs).map_err(err)?;
+        // id-value pairs: u64 len, u32 id, value[len-4]
+        let mut p = 0usize;
+        let mut block: Option<&[u8]> = None;
+        while p + 12 <= pairs.len() {
+            let ln = le_u64(&pairs, p).unwrap() as usize;
+            if ln < 4 || p + 8 + ln > pairs.len() {
+                break;
+            }
+            let id = le_u32(&pairs, p + 8).unwrap();
+            if id == V2_ID {
+                block = Some(&pairs[p + 12..p + 8 + ln]);
+                break;
+            }
+            if id == V3_ID && block.is_none() {
+                block = Some(&pairs[p + 12..p + 8 + ln]);
+            }
+            p += 8 + ln;
+        }
+        let blk = block.ok_or("The APK has no v2/v3 signature block.")?;
+        // signers(seq u32) -> signer(u32) -> signed-data(u32) -> digests(seq u32, skip)
+        //   -> certificates(seq u32) -> first cert(u32)
+        let u = |b: &[u8], o: usize| le_u32(b, o).ok_or_else(|| "Malformed signing block.".to_string());
+        let mut o = 0usize;
+        o += 4; // signers sequence length
+        o += 4; // signer length
+        let sd_len = u(blk, o)? as usize;
+        o += 4;
+        let sd = blk.get(o..o + sd_len).ok_or("Malformed signed-data block.")?;
+        let mut oo = 0usize;
+        let dig_len = u(sd, oo)? as usize;
+        oo += 4 + dig_len; // skip digests
+        let _certs_len = u(sd, oo)?;
+        oo += 4;
+        let cert_len = u(sd, oo)? as usize;
+        oo += 4;
+        sd.get(oo..oo + cert_len)
+            .map(|c| c.to_vec())
+            .ok_or_else(|| "Couldn't read the signing certificate.".to_string())
+    }
+
+    fn chunk_size(header: &[u8]) -> usize {
+        le_u32(header, 8).unwrap_or(0) as usize
+    }
+
+    /// Peel the GMW1 container, returning the inner (still xorshift-protected) metadata
+    /// and the info needed to wrap it back up.
+    pub fn unwrap(enc: &[u8], cert: &[u8]) -> Result<(Vec<u8>, Gmw1), String> {
+        if !is_wrapped(enc) {
+            return Err("Not a GMW1 file.".into());
+        }
+        if le_u32(enc, 4).map(|v| v & 0xffff) != Some(1) {
+            return Err("Unsupported GMW1 version.".into());
+        }
+        let csz = chunk_size(enc);
+        let ptsize = le_u64(enc, 12).ok_or("Truncated GMW1 header.")? as usize;
+        let nchunks = le_u32(enc, 20).ok_or("Truncated GMW1 header.")? as usize;
+        if csz == 0 {
+            return Err("GMW1 header has a zero chunk size.".into());
+        }
+        let header = enc[..HEADER_LEN].to_vec();
+        let salt = &header[0x1c..0x34];
+        let cert_hash = {
+            let mut h = Sha256::new();
+            h.update(cert);
+            h.finalize()
+        };
+        let keyctx = hkdf(&cert_hash, &VM_SECRET, INFO_CERT);
+        let session = hkdf(salt, &keyctx, INFO_FILE);
+        let g = Gmw1 { header, session };
+        let out = decrypt_chunks(enc, &g, csz, ptsize, nchunks)?;
+        Ok((out, g))
+    }
+
+    /// Decrypt and authenticate every chunk of a GMW1 file with an already-derived key.
+    fn decrypt_chunks(enc: &[u8], g: &Gmw1, csz: usize, ptsize: usize, nchunks: usize) -> Result<Vec<u8>, String> {
+        let cipher = ChaCha20Poly1305::new_from_slice(&g.session).map_err(|_| "bad key".to_string())?;
+        let mut out = Vec::with_capacity(ptsize);
+        let mut off = HEADER_LEN;
+        let mut done = 0usize;
+        for i in 0..nchunks {
+            let ln = csz.min(ptsize - done);
+            let end = off + ln + 16;
+            let ct = enc.get(off..end).ok_or("GMW1 file is truncated.")?;
+            let mut nonce = [0u8; 12];
+            nonce[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+            let mut aad = g.header.clone();
+            aad.extend_from_slice(&(i as u32).to_le_bytes());
+            aad.extend_from_slice(&0u32.to_le_bytes());
+            let pt = cipher
+                .decrypt(nonce.as_ref().into(), Payload { msg: ct, aad: &aad })
+                .map_err(|_| format!("GMW1 chunk {i} failed to authenticate (wrong signing key, or this build changed the wrap key).") )?;
+            out.extend_from_slice(&pt);
+            off = end;
+            done += ln;
+        }
+        Ok(out)
+    }
+
+    /// Decrypt a GMW1 file with a known key (for verifying a just-built wrap). Reads the
+    /// size and chunk count from the file's own header.
+    pub fn unwrap_with(enc: &[u8], g: &Gmw1) -> Result<Vec<u8>, String> {
+        if !is_wrapped(enc) {
+            return Err("Not a GMW1 file.".into());
+        }
+        let csz = chunk_size(enc);
+        let ptsize = le_u64(enc, 12).ok_or("Truncated GMW1 header.")? as usize;
+        let nchunks = le_u32(enc, 20).ok_or("Truncated GMW1 header.")? as usize;
+        if csz == 0 {
+            return Err("GMW1 header has a zero chunk size.".into());
+        }
+        decrypt_chunks(enc, g, csz, ptsize, nchunks)
+    }
+
+    /// Rebuild a GMW1 file around (possibly edited) inner metadata, reusing the original
+    /// header's salt so the derived key stays valid. Tags and the size/chunk-count fields
+    /// are recomputed for the new length.
+    pub fn wrap(inner: &[u8], g: &Gmw1) -> Result<Vec<u8>, String> {
+        let csz = chunk_size(&g.header);
+        if csz == 0 {
+            return Err("GMW1 header has a zero chunk size.".into());
+        }
+        let nchunks = inner.len().div_ceil(csz);
+        let mut header = g.header.clone();
+        header[12..20].copy_from_slice(&(inner.len() as u64).to_le_bytes());
+        header[20..24].copy_from_slice(&(nchunks as u32).to_le_bytes());
+        let cipher = ChaCha20Poly1305::new_from_slice(&g.session).map_err(|_| "bad key".to_string())?;
+        let mut out = header.clone();
+        let mut done = 0usize;
+        for i in 0..nchunks {
+            let ln = csz.min(inner.len() - done);
+            let mut nonce = [0u8; 12];
+            nonce[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+            let mut aad = header.clone();
+            aad.extend_from_slice(&(i as u32).to_le_bytes());
+            aad.extend_from_slice(&0u32.to_le_bytes());
+            let ct = cipher
+                .encrypt(nonce.as_ref().into(), Payload { msg: &inner[done..done + ln], aad: &aad })
+                .map_err(|_| "GMW1 re-encrypt failed.".to_string())?;
+            out.extend_from_slice(&ct);
+            done += ln;
+        }
+        // final auth-only tag over the header, nonce carrying the chunk count
+        let mut nonce = [0u8; 12];
+        nonce[4..8].copy_from_slice(&(nchunks as u32).to_le_bytes());
+        let tag = cipher
+            .encrypt(nonce.as_ref().into(), Payload { msg: &[], aad: &header })
+            .map_err(|_| "GMW1 re-encrypt failed.".to_string())?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+}
+
 // ---------------------------------------------------------------- ELF ----
 
 struct Elf<'a> {
@@ -774,10 +1025,14 @@ pub enum Scheme {
 }
 
 pub struct Analysis {
+    /// the inner metadata as stored (after any GMW1 unwrap): what `reencrypt` works against
     pub encrypted: Vec<u8>,
     pub standard: Vec<u8>,
     pub scheme: Scheme,
     pub unity: Option<String>,
+    /// present when the APK wrapped the metadata in a GMW1 container; the rebuilt inner
+    /// bytes must be re-wrapped with `engine::gmw::wrap` before they go back in the APK
+    pub gmw: Option<gmw::Gmw1>,
 }
 
 /// Decrypts the metadata of an APK held in memory and remembers how, so it can be re-encrypted.
@@ -789,10 +1044,31 @@ pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Resul
     let unity = find_unity_version(&mut zip);
     if enc.len() >= 8 && u32::from_le_bytes(enc[..4].try_into().unwrap()) == SANITY {
         prog(6, 1.0, "Metadata isn't encrypted");
-        return Ok(Analysis { standard: enc.clone(), encrypted: enc, scheme: Scheme::Plain, unity });
+        return Ok(Analysis { standard: enc.clone(), encrypted: enc, scheme: Scheme::Plain, unity, gmw: None });
     }
-    // A custom runtime wrapper (its own ASCII tag at the start) is unwrapped in memory, not
-    // from the file, so neither the native loader nor the generic attacks can touch it. Stop
+    // GillaMetaWrap ("GMW1"): an outer container keyed to the APK's signing certificate.
+    // Peel it to the inner metadata (which is the ordinary xorshift-protected file), remember
+    // the wrapping so the result can be re-wrapped, and carry on as usual.
+    if gmw::is_wrapped(&enc) {
+        prog(1, 0.12, "Unwrapping GillaMetaWrap (GMW1)");
+        let mut reader = zip.into_inner();
+        let cert = gmw::signing_cert(&mut reader)?;
+        let (inner, g) = gmw::unwrap(&enc, &cert)?;
+        let mut zip = zip::ZipArchive::new(reader).map_err(|_| "That file isn't a valid APK.".to_string())?;
+        if inner.len() >= 8 && u32::from_le_bytes(inner[..4].try_into().unwrap()) == SANITY {
+            prog(6, 1.0, "Finished");
+            return Ok(Analysis { standard: inner.clone(), encrypted: inner, scheme: Scheme::Plain, unity, gmw: Some(g) });
+        }
+        return match native_decrypt_map(&mut zip, &inner, unity.clone(), prog) {
+            Ok((out, map)) => {
+                prog(6, 1.0, "Finished");
+                Ok(Analysis { encrypted: inner, standard: out, scheme: Scheme::Native(map), unity, gmw: Some(g) })
+            }
+            Err(e) => Err(format!("Unwrapped the GMW1 container, but the inner metadata uses a protection this tool doesn't know: {e}")),
+        };
+    }
+    // Any other custom runtime wrapper (its own ASCII tag at the start) is unwrapped in memory,
+    // not from the file, so neither the native loader nor the generic attacks can touch it. Stop
     // here rather than reading the whole libil2cpp.so and grinding through every library.
     if let Some(tag) = wrapper_tag(&enc) {
         return Err(format!("This APK uses a custom metadata wrapper ({tag}) that this tool doesn't know; it's unwrapped at runtime, so it can't be decrypted from the file alone."));
@@ -800,7 +1076,7 @@ pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Resul
     match native_decrypt_map(&mut zip, &enc, unity.clone(), prog) {
         Ok((out, map)) => {
             prog(6, 1.0, "Finished");
-            Ok(Analysis { encrypted: enc, standard: out, scheme: Scheme::Native(map), unity })
+            Ok(Analysis { encrypted: enc, standard: out, scheme: Scheme::Native(map), unity, gmw: None })
         }
         Err(e) => {
             prog(2, 0.30, "Trying generic methods");
@@ -814,7 +1090,7 @@ pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Resul
             match fallback::attack(&enc, &blobs, &|f, t| prog(3, 0.40 + 0.3 * f, t)) {
                 Some((o, how)) => {
                     prog(6, 1.0, "Finished");
-                    Ok(Analysis { encrypted: enc, standard: o, scheme: Scheme::Fallback(how), unity })
+                    Ok(Analysis { encrypted: enc, standard: o, scheme: Scheme::Fallback(how), unity, gmw: None })
                 }
                 None => Err(format!("{e} Generic XOR, AES and prefix attacks didn't work either.")),
             }

@@ -24,11 +24,18 @@ fn info(a: &Analysis) -> serde_json::Value {
         Scheme::Fallback(h) => ("fallback", format!("Decrypted by a generic attack: {h}.")),
     };
     let strings = strings::read(&a.standard).map(|v| v.len() as i64).unwrap_or(-1);
+    let how = if a.gmw.is_some() {
+        let rest: String = how.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_lowercase() } else { c }).collect();
+        format!("Unwrapped the GillaMetaWrap (GMW1) container, then {rest}")
+    } else {
+        how
+    };
     serde_json::json!({
         "version": version,
         "unity": a.unity,
         "scheme": scheme,
         "how": how,
+        "wrapped": a.gmw.is_some(),
         "size": a.standard.len(),
         "encryptedSize": a.encrypted.len(),
         "strings": strings,
@@ -124,8 +131,23 @@ pub fn build(edits_json: &str) -> Result<Built, String> {
             }
             Scheme::Fallback(_) => return Err("This APK was decrypted by a generic attack, which can't be reversed. Download the decrypted file instead.".into()),
         };
+        let inner_grew: i64 = encrypted.len() as i64 - a.encrypted.len() as i64;
+        // If the APK wrapped the metadata in a GMW1 container, wrap the (re-encrypted) inner
+        // bytes back up so the downloaded file drops straight into the sealed APK. Verify by
+        // unwrapping it again with the same key.
+        let (encrypted, how) = match &a.gmw {
+            Some(g) => {
+                let wrapped = engine::gmw::wrap(&encrypted, g)?;
+                let back = engine::gmw::unwrap_with(&wrapped, g)?;
+                if back != encrypted {
+                    return Err("The re-wrapped GMW1 file didn't unwrap back to the inner metadata.".into());
+                }
+                (wrapped, "Inner metadata re-encrypted, then re-wrapped in the GMW1 container (checked by unwrapping it again).")
+            }
+            None => (encrypted, how),
+        };
         let grew: i64 = encrypted.len() as i64 - a.encrypted.len() as i64;
-        let report = serde_json::json!({ "edited": want.len(), "how": how, "sizeChange": grew }).to_string();
+        let report = serde_json::json!({ "edited": want.len(), "how": how, "sizeChange": grew, "innerSizeChange": inner_grew, "wrapped": a.gmw.is_some() }).to_string();
         Ok(Built { standard, encrypted, report })
     })
 }

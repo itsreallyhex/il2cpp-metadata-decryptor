@@ -11,7 +11,13 @@ fn main() {
     std::fs::create_dir_all(out).unwrap();
     let t = std::time::Instant::now();
     let an = engine::analyze(std::io::Cursor::new(&apk[..]), &|_, _, m| eprintln!("  {m}")).expect("analyze");
-    println!("decrypted in {:?}, {} bytes, unity {:?}", t.elapsed(), an.standard.len(), an.unity);
+    println!("decrypted in {:?}, {} bytes, unity {:?}, gmw-wrapped {}", t.elapsed(), an.standard.len(), an.unity, an.gmw.is_some());
+    if let Some(g) = &an.gmw {
+        // the inner bytes wrapped back up must unwrap to exactly the inner bytes
+        let rewrapped = engine::gmw::wrap(&an.encrypted, g).unwrap();
+        let back = engine::gmw::unwrap_with(&rewrapped, g).unwrap();
+        println!("GMW1 unedited re-wrap round-trips: {}", back == an.encrypted);
+    }
     let native = match &an.scheme { engine::Scheme::Native(m) => Some(m), _ => { println!("plain or fallback scheme: string test only"); None } };
     if let Some(m) = native {
         let same = engine::reencrypt(&an.encrypted, m, &an.standard).unwrap();
