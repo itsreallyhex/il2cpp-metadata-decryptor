@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Decrypt, edit and re-encrypt Unity IL2CPP global-metadata.dat in your browser.">
 <meta name="theme-color" content="#0a0806">
-<title>Metadata Decryptor</title>
+<title>Metadata Tools</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -13,34 +13,29 @@
 <main>
 
 <header>
-<pre class="logo" aria-label="Metadata Decryptor"> __  __  _____  _____     _     ____      _     _____     _
+<pre class="logo" aria-label="Metadata Tools"> __  __  _____  _____     _     ____      _     _____     _
 |  \/  || ____||_   _|   / \   |  _ \    / \   |_   _|   / \
 | |\/| ||  _|    | |    / _ \  | | | |  / _ \    | |    / _ \
 | |  | || |___   | |   / ___ \ | |_| | / ___ \   | |   / ___ \
 |_|  |_||_____|  |_|  /_/   \_\|____/ /_/   \_\  |_|  /_/   \_\
- ____   _____   ____  ____  __   __ ____   _____   ___   ____
-|  _ \ | ____| / ___||  _ \ \ \ / /|  _ \ |_   _| / _ \ |  _ \
-| | | ||  _|  | |    | |_) | \ V / | |_) |  | |  | | | || |_) |
-| |_| || |___ | |___ |  _ &lt;   | |  |  __/   | |  | |_| ||  _ &lt;
-|____/ |_____| \____||_| \_\  |_|  |_|      |_|   \___/ |_| \_\</pre>
-<p class="tag"><span class="dim">$</span> decrypt / edit strings / re-encrypt <span class="dim">// il2cpp global-metadata.dat</span><span class="cursor">_</span></p>
-<p class="note">runs 100% in your browser. the apk never leaves your machine.</p>
+ _____   ___    ___   _      ____
+|_   _| / _ \  / _ \ | |    / ___|
+  | |  | | | || | | || |    \___ \
+  | |  | |_| || |_| || |___  ___) |
+  |_|   \___/  \___/ |_____||____/</pre>
 </header>
 
 <section class="box" id="s-load">
-<div class="bar-top"><span>+--[ 01 ]--[ LOAD ]</span><i></i><span>+</span></div>
+<div class="bar-top"><span>+</span><i></i><span class="label">[ 01 &middot; LOAD ]</span><i></i><span>+</span></div>
 <div class="inner">
 <input type="file" id="pick" accept=".apk,.zip" hidden>
 <button id="drop" class="drop" type="button">
-<pre>
-      |
+<pre>      |
     \ | /         drop an APK here
      \|/
       V           or click to choose one
-   -------
-</pre>
+   -------</pre>
 </button>
-<pre id="work" class="work" hidden></pre>
 <pre id="err" class="bad" hidden></pre>
 <div id="result" hidden>
 <pre id="res" class="res"></pre>
@@ -51,19 +46,19 @@
 </section>
 
 <section class="box" id="editor" hidden>
-<div class="bar-top"><span>+--[ 02 ]--[ STRINGS ]</span><i></i><span>+</span></div>
+<div class="bar-top"><span>+</span><i></i><span class="label">[ 02 &middot; STRINGS ]</span><i></i><span>+</span></div>
 <div class="inner">
 <div class="search"><span class="hi">search&gt;</span><input id="search" autocomplete="off" spellcheck="false" placeholder="type to filter, or a #number"><button id="only" class="btn small">[ EDITED: 0 ]</button></div>
-<p class="dim small">\n new line   \t tab   \\ backslash   // strings can grow or shrink</p>
+<p class="dim small center">\n new line &middot; \t tab &middot; \\ backslash &middot; strings can grow or shrink</p>
 <div id="list"></div>
-<p id="more" class="dim small"></p>
+<p id="more" class="dim small center"></p>
 </div>
 <div class="bar-bot"><span>+</span><i></i><span>+</span></div>
 </section>
 
 <section class="box" id="build" hidden>
-<div class="bar-top"><span>+--[ 03 ]--[ RE-ENCRYPT ]</span><i></i><span>+</span></div>
-<div class="inner">
+<div class="bar-top"><span>+</span><i></i><span class="label">[ 03 &middot; RE-ENCRYPT ]</span><i></i><span>+</span></div>
+<div class="inner center">
 <p class="dim small">writes global-metadata.dat back in the game's own protected format, then decrypts it again to prove it.</p>
 <p class="actions"><button id="do-build" class="btn big">[ RE-ENCRYPT ]</button></p>
 <div id="build-out" hidden>
@@ -76,10 +71,15 @@
 <div class="bar-bot"><span>+</span><i></i><span>+</span></div>
 </section>
 
-<footer>made by <span class="hi">stripes</span> // <a href="https://github.com/stripesvr/il2cpp-metadata-decryptor">source on github</a> // open source the world</footer>
-</main>
+<section class="box" id="s-log">
+<div class="bar-top"><span>+</span><i></i><span class="label">[ LOG ]</span><i></i><span>+</span></div>
+<div class="inner">
+<pre id="log" class="log">&gt; engine loading...</pre>
+</div>
+<div class="bar-bot"><span>+</span><i></i><span>+</span></div>
+</section>
 
-<div class="status"><span id="st-engine">[ engine: loading ]</span><span id="st-file">[ no file ]</span><span id="st-edits">[ 0 edits ]</span></div>
+</main>
 <script src="app.js"></script>
 </body>
 </html>

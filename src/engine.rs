@@ -621,8 +621,8 @@ pub struct NativeMap {
     pub header_seed: u64,
     pub header_sbox: Vec<u8>,
     pub header_len: usize,
-    /// slot order: (count, size, offset) instead of (count, offset, size)
-    pub size_first: bool,
+    /// byte positions of (count, offset, size) inside each 12-byte header slot
+    pub pos: (usize, usize, usize),
     pub tables: Vec<EncTable>,
 }
 
@@ -666,21 +666,27 @@ fn native_decrypt_map<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchiv
     keystream_xor(&mut hdr, ld.header_seed, &ld.header_sbox);
 
     struct T { off: i64, size: usize, count: u32, key: Option<(u64, Vec<u8>)>, slot: Option<(usize, i64)> }
-    // Slots are 12 bytes: (count, offset, size) or (count, size, offset) depending on build.
-    let size_first = ld.sections.first().map(|s| s.size_field < s.off_field).unwrap_or(false);
+    // Slots are 12 bytes holding count, offset and size; the order differs per build
+    // ((count, offset, size), (count, size, offset), (size, count, offset), ...), so it is
+    // read from the loader: where it loads the offset and the size of each encrypted table.
+    let Some(first) = ld.sections.first() else { return Err("Unrecognised header layout (no encrypted tables).".into()) };
+    let (po, ps) = ((first.off_field % 12) as usize, (first.size_field % 12) as usize);
+    if po % 4 != 0 || ps % 4 != 0 || po == ps || first.off_field / 12 != first.size_field / 12 {
+        return Err("Unrecognised header layout.".into());
+    }
+    let pos = (12 - po - ps, po, ps);
+    let slot_base = |off_field: u32| (off_field / 12 * 12) as usize;
     let slot = |off_field: u32| -> Result<(u32, i32, i32), String> {
-        let b = if size_first { off_field.checked_sub(8) } else { off_field.checked_sub(4) };
-        let Some(b) = b.map(|b| b as usize) else { return Err("Unrecognised header layout.".into()) };
-        if b % 12 != 0 || b + 12 > hdr.len() {
+        let b = slot_base(off_field);
+        if off_field as usize % 12 != po || b + 12 > hdr.len() {
             return Err("Unrecognised header layout.".into());
         }
         let g = |o: usize| i32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
-        if size_first { Ok((g(b) as u32, g(b + 8), g(b + 4))) } else { Ok((g(b) as u32, g(b + 4), g(b + 8))) }
+        Ok((g(b + pos.0) as u32, g(b + pos.1), g(b + pos.2)))
     };
-    let slot_base = |off_field: u32| (if size_first { off_field - 8 } else { off_field - 4 }) as usize;
     let mut tabs: Vec<T> = Vec::new();
     for s in &ld.sections {
-        if (s.size_field < s.off_field) != size_first || s.size_field.abs_diff(s.off_field) != 4 { return Err("Unrecognised header layout.".into()); }
+        if s.off_field / 12 != s.size_field / 12 || (s.size_field % 12) as usize != ps { return Err("Unrecognised header layout.".into()); }
         let (c, o, z) = slot(s.off_field)?;
         tabs.push(T { off: o as i64 + s.delta, size: z as usize, count: c, key: Some((s.seed, s.sbox.clone())), slot: Some((slot_base(s.off_field), s.delta)) });
     }
@@ -748,7 +754,7 @@ fn native_decrypt_map<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchiv
         header_seed: ld.header_seed,
         header_sbox: ld.header_sbox.clone(),
         header_len: ld.header_len,
-        size_first,
+        pos,
         tables: tabs.into_iter().map(|t| EncTable { off: t.off as usize, size: t.size, count: t.count, key: t.key, slot: t.slot }).collect(),
     };
     Ok((out, map))
@@ -785,6 +791,12 @@ pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Resul
         prog(6, 1.0, "Metadata isn't encrypted");
         return Ok(Analysis { standard: enc.clone(), encrypted: enc, scheme: Scheme::Plain, unity });
     }
+    // A custom runtime wrapper (its own ASCII tag at the start) is unwrapped in memory, not
+    // from the file, so neither the native loader nor the generic attacks can touch it. Stop
+    // here rather than reading the whole libil2cpp.so and grinding through every library.
+    if let Some(tag) = wrapper_tag(&enc) {
+        return Err(format!("This APK uses a custom metadata wrapper ({tag}) that this tool doesn't know; it's unwrapped at runtime, so it can't be decrypted from the file alone."));
+    }
     match native_decrypt_map(&mut zip, &enc, unity.clone(), prog) {
         Ok((out, map)) => {
             prog(6, 1.0, "Finished");
@@ -807,6 +819,19 @@ pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Resul
                 None => Err(format!("{e} Generic XOR, AES and prefix attacks didn't work either.")),
             }
         }
+    }
+}
+
+/// If the metadata begins with a short printable-ASCII tag (a custom wrapper's magic,
+/// e.g. "GMW1") rather than raw-looking ciphertext, return that tag. Real encrypted
+/// metadata starts with high-entropy bytes, not letters and digits.
+fn wrapper_tag(enc: &[u8]) -> Option<String> {
+    let head = enc.get(..4)?;
+    let printable = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if head.iter().all(|&b| printable(b)) && head.iter().any(|b| b.is_ascii_alphabetic()) {
+        Some(head.iter().map(|&b| b as char).collect())
+    } else {
+        None
     }
 }
 
@@ -855,7 +880,7 @@ pub fn reencrypt(orig: &[u8], map: &NativeMap, standard: &[u8]) -> Result<Vec<u8
     for (t, &(at, ss)) in map.tables.iter().zip(&placed) {
         let Some((base, delta)) = t.slot else { continue };
         let field = (at as i64 - delta) as i32;
-        let (op, sp) = if map.size_first { (base + 8, base + 4) } else { (base + 4, base + 8) };
+        let (op, sp) = (base + map.pos.1, base + map.pos.2);
         hdr[op..op + 4].copy_from_slice(&field.to_le_bytes());
         hdr[sp..sp + 4].copy_from_slice(&(ss as i32).to_le_bytes());
         let _ = t.count; // counts don't change: string edits never add or remove entries
@@ -880,8 +905,8 @@ pub fn redecrypt(enc: &[u8], map: &NativeMap) -> Result<Vec<u8>, String> {
     for t in &map.tables {
         match t.slot {
             Some((base, delta)) => {
-                let (o, s) = if map.size_first { (g(base + 8), g(base + 4)) } else { (g(base + 4), g(base + 8)) };
-                rows.push((o as i64 + delta, s as usize, g(base) as u32, t));
+                let (o, s) = (g(base + map.pos.1), g(base + map.pos.2));
+                rows.push((o as i64 + delta, s as usize, g(base + map.pos.0) as u32, t));
                 synth_off = o as i64 + delta;
             }
             None => rows.push((synth_off, 0, 0, t)),
