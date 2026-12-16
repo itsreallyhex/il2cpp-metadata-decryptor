@@ -8,7 +8,7 @@ let strings = [];          // original literals
 let binary = new Set();    // not valid UTF-8: read-only
 let edits = new Map();     // index -> new text
 let onlyEdited = false;
-let shown = 200;
+let shown = 150;
 let built = null;
 
 const esc = (s) => s.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t');
@@ -16,6 +16,9 @@ const unesc = (s) => s.replace(/\\(\\|n|r|t)/g, (_, c) => ({ '\\': '\\', n: '\n'
 const len = (s) => utf8.encode(s).length;
 const size = (n) => n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + ' MB' : n >= 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B';
 const show = (id, on) => { $(id).hidden = !on; };
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+function status(id, text, cls) { const s = $(id); s.textContent = `[ ${text} ]`; s.className = cls || ''; }
 
 function save(data, file) {
   const url = URL.createObjectURL(new Blob([data]));
@@ -24,9 +27,20 @@ function save(data, file) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-function bar(frac, text) {
-  const n = Math.round(frac * 30);
-  $('work').textContent = `${name}\n[${'#'.repeat(n)}${'.'.repeat(30 - n)}] ${String(Math.round(frac * 100)).padStart(3)}%  ${text}`;
+// ---- progress: [#########.........]  with a spinner
+const SPIN = '|/-\\';
+let spin = 0, last = { frac: 0, text: '' }, spinTimer = null;
+function drawBar() {
+  const W = 32, n = Math.round(last.frac * W);
+  $('work').textContent =
+    `${SPIN[spin++ % 4]} ${name}\n` +
+    `  [${'#'.repeat(n)}${'.'.repeat(W - n)}] ${String(Math.round(last.frac * 100)).padStart(3)}%\n` +
+    `  > ${last.text}`;
+}
+function bar(frac, text) { last = { frac, text }; drawBar(); }
+function busy(on) {
+  clearInterval(spinTimer);
+  if (on) spinTimer = setInterval(drawBar, 110);
 }
 
 // ---- open
@@ -36,26 +50,29 @@ function open(file) {
   edits.clear(); built = null; onlyEdited = false;
   ['err', 'result', 'editor', 'build', 'build-out', 'drop'].forEach((id) => show(id, false));
   show('work', true);
-  bar(0, 'reading the APK');
+  bar(0, 'reading the apk'); busy(true);
+  status('st-file', name, 'busy'); status('st-edits', '0 edits');
   worker.postMessage({ cmd: 'open', file });
 }
 
 $('drop').onclick = () => $('pick').click();
-$('drop').onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') $('pick').click(); };
 $('pick').onchange = (e) => open(e.target.files[0]);
 $('again').onclick = () => {
   $('pick').value = '';
   ['result', 'editor', 'build', 'err'].forEach((id) => show(id, false));
-  show('drop', true);
+  show('drop', true); status('st-file', 'no file');
 };
-document.addEventListener('dragover', (e) => { e.preventDefault(); $('drop').classList.add('over'); });
-document.addEventListener('dragleave', () => $('drop').classList.remove('over'));
-document.addEventListener('drop', (e) => { e.preventDefault(); $('drop').classList.remove('over'); open(e.dataTransfer.files[0]); });
+let dragDepth = 0;
+document.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; $('drop').classList.add('over'); });
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('drop').classList.remove('over'); } });
+document.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; $('drop').classList.remove('over'); open(e.dataTransfer.files[0]); });
 
 // ---- worker
 worker.onmessage = (e) => {
   const m = e.data;
-  if (m.type === 'progress') bar(m.frac, m.text.toLowerCase());
+  if (m.type === 'ready') status('st-engine', 'engine: ready', 'on');
+  else if (m.type === 'progress') bar(m.frac, m.text.toLowerCase());
   else if (m.type === 'opened') opened(m.info);
   else if (m.type === 'strings') {
     strings = m.data.strings; binary = new Set(m.data.binary);
@@ -64,30 +81,41 @@ worker.onmessage = (e) => {
   } else if (m.type === 'file') save(m.bytes, m.name);
   else if (m.type === 'built') {
     built = m;
-    $('do-build').disabled = false;
+    $('do-build').disabled = false; $('do-build').textContent = '[ RE-ENCRYPT ]';
     const r = m.report, ch = r.sizeChange;
-    $('build-report').textContent = `ok: ${r.edited} string(s) changed.\n${r.how}` +
-      (ch ? `\nfile is ${size(Math.abs(ch))} ${ch > 0 ? 'bigger' : 'smaller'}.` : '');
+    $('build-report').textContent =
+      `[ OK ] ${r.edited} string${r.edited === 1 ? '' : 's'} changed\n` +
+      `[ OK ] ${r.how.toLowerCase()}` +
+      (ch ? `\n[ OK ] file is ${size(Math.abs(ch))} ${ch > 0 ? 'bigger' : 'smaller'}` : '');
     show('build-out', true);
   } else if (m.type === 'error') {
-    show('work', false);
-    $('do-build').disabled = false;
-    if (m.cmd === 'open') show('drop', true);
-    $('err').textContent = '! ' + m.message;
+    busy(false); show('work', false);
+    $('do-build').disabled = false; $('do-build').textContent = '[ RE-ENCRYPT ]';
+    if (m.cmd === 'open') { show('drop', true); status('st-file', 'no file'); }
+    $('err').textContent = `[ FAIL ] ${m.message}`;
     show('err', true);
   }
 };
 
+function leader(k, v) {
+  const line = el('div');
+  line.append(el('span', 'dim', (k + ' ').padEnd(18, '.') + ' '), el('b', null, v));
+  return line;
+}
+
 function opened(info) {
-  show('work', false);
-  show('result', true);
-  $('res').textContent =
-    `> ${name}\n` +
-    `  unity    ${info.unity || 'unknown'}\n` +
-    `  version  v${info.version}\n` +
-    `  size     ${size(info.size)}\n` +
-    `  strings  ${info.strings >= 0 ? info.strings : 'unreadable'}\n` +
-    `  ${info.how}`;
+  busy(false); show('work', false); show('result', true);
+  status('st-file', name, 'on');
+  const r = $('res'); r.textContent = '';
+  r.append(
+    el('div', 'ok', `[ OK ] ${name}`),
+    leader('unity', info.unity || 'unknown'),
+    leader('metadata', 'v' + info.version),
+    leader('size', size(info.size)),
+    leader('strings', info.strings >= 0 ? info.strings.toLocaleString('en-US') : 'unreadable'),
+    leader('method', info.scheme === 'native' ? 'game loader keys' : info.scheme),
+    el('div', 'dim', info.how.toLowerCase()),
+  );
   if (info.strings >= 0) worker.postMessage({ cmd: 'strings' });
   show('build', info.canReencrypt && info.strings >= 0);
 }
@@ -96,7 +124,7 @@ $('dl-dec').onclick = () => worker.postMessage({ cmd: 'decrypted' });
 
 // ---- strings
 function matches() {
-  const q = $('search').value.toLowerCase();
+  const q = $('search').value.toLowerCase().replace(/^#/, '');
   const out = [];
   for (let i = 0; i < strings.length; i++) {
     if (onlyEdited && !edits.has(i)) continue;
@@ -111,45 +139,51 @@ function matches() {
 function changed() {
   built = null;
   show('build-out', false);
-  $('only').textContent = `[ edited: ${edits.size} ]`;
+  $('only').textContent = `[ EDITED: ${edits.size} ]`;
+  status('st-edits', `${edits.size} edit${edits.size === 1 ? '' : 's'}`, edits.size ? 'busy' : '');
 }
 
+const fit = (ta) => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
+
 function row(i) {
-  const d = document.createElement('div');
-  d.className = 'row';
-  const n = document.createElement('span'); n.className = 'n'; n.textContent = '#' + i;
-  const ta = document.createElement('textarea');
+  const d = el('div', 'row');
+  const mark = el('span', 'mark');
+  const n = el('span', 'n', '#' + i);
+  const ta = el('textarea');
   ta.rows = 1; ta.spellcheck = false;
   ta.value = esc(edits.has(i) ? edits.get(i) : strings[i]);
   ta.readOnly = binary.has(i);
-  const side = document.createElement('div'); side.className = 'side';
-  const info = document.createElement('span');
-  const undo = document.createElement('button'); undo.textContent = '[ undo ]';
+  const side = el('div', 'side');
+  const info = el('span');
+  const undo = el('button', 'btn small', '[ UNDO ]');
   const upd = () => {
     const ed = edits.has(i);
     const a = len(strings[i]), b = len(ed ? edits.get(i) : strings[i]);
-    info.textContent = binary.has(i) ? 'binary' : ed && a !== b ? `${a}->${b} B` : `${b} B`;
+    info.textContent = binary.has(i) ? 'binary' : ed && a !== b ? `${a} -> ${b} B` : `${b} B`;
+    info.className = ed && a !== b ? 'grow' : '';
+    mark.textContent = ed ? '*' : '';
     undo.hidden = !ed;
     d.classList.toggle('edited', ed);
   };
   ta.oninput = () => {
     const v = unesc(ta.value);
     if (v === strings[i]) edits.delete(i); else edits.set(i, v);
-    upd(); changed();
+    fit(ta); upd(); changed();
   };
   undo.onclick = () => {
     edits.delete(i); ta.value = esc(strings[i]);
-    upd(); changed();
+    fit(ta); upd(); changed();
     if (onlyEdited) render();
   };
   side.append(info, undo);
-  d.append(n, ta, side);
+  d.append(mark, n, ta, side);
   upd();
+  requestAnimationFrame(() => fit(ta));
   return d;
 }
 
 function moreText(total) {
-  $('more').textContent = !total ? 'nothing found.' : total > shown ? `showing ${shown} of ${total}. scroll for more.` : '';
+  $('more').textContent = !total ? '-- no matches --' : total > shown ? `-- ${shown} of ${total.toLocaleString('en-US')} shown, scroll for more --` : `-- ${total.toLocaleString('en-US')} shown --`;
 }
 
 function render() {
@@ -162,22 +196,22 @@ function render() {
 }
 
 let timer;
-$('search').oninput = () => { clearTimeout(timer); timer = setTimeout(() => { shown = 200; render(); }, 150); };
-$('only').onclick = () => { onlyEdited = !onlyEdited; shown = 200; render(); };
+$('search').oninput = () => { clearTimeout(timer); timer = setTimeout(() => { shown = 150; render(); }, 150); };
+$('only').onclick = () => { onlyEdited = !onlyEdited; $('only').classList.toggle('ghost', false); shown = 150; render(); };
 window.addEventListener('scroll', () => {
-  if ($('editor').hidden || window.innerHeight + window.scrollY < document.body.offsetHeight - 600) return;
+  if ($('editor').hidden || window.innerHeight + window.scrollY < document.body.offsetHeight - 700) return;
   const m = matches();
   if (shown >= m.length) return;
   const f = document.createDocumentFragment();
-  for (const i of m.slice(shown, shown + 200)) f.append(row(i));
+  for (const i of m.slice(shown, shown + 150)) f.append(row(i));
   $('list').append(f);
-  shown += 200;
+  shown += 150;
   moreText(m.length);
 });
 
 // ---- re-encrypt
 $('do-build').onclick = () => {
-  $('do-build').disabled = true;
+  $('do-build').disabled = true; $('do-build').textContent = '[ WORKING... ]';
   show('err', false);
   worker.postMessage({ cmd: 'build', edits: Object.fromEntries(edits) });
 };

@@ -1,6 +1,7 @@
 // Runs the WebAssembly engine off the page thread.
 importScripts('pkg/metadata_decryptor_web.js');
 const ready = wasm_bindgen('pkg/metadata_decryptor_web_bg.wasm');
+ready.then(() => self.postMessage({ type: 'ready' }));
 
 self.onmessage = async (e) => {
   const m = e.data;
