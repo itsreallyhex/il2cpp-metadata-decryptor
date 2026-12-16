@@ -343,12 +343,9 @@ fn aes_hunt(enc: &[u8], blobs: &[(String, Vec<u8>)], pass: usize, prog: &dyn Fn(
     for (name, blob) in blobs {
         if blob.len() < 32 { continue; }
         let chunk = (blob.len() / threads).max(1 << 16);
-        std::thread::scope(|s| {
-            let mut start = 0;
-            while start < blob.len() {
-                let end = (start + chunk).min(blob.len());
-                let (found, stop) = (&found, &stop);
-                s.spawn(move || {
+        let (found_r, stop_r) = (&found, &stop);
+        let work = move |start: usize, end: usize| {
+                    let (found, stop) = (found_r, stop_r);
                     for i in start..end {
                         // pass 0: 4-byte aligned keys (the common case); pass 1: the rest
                         if (i % 4 == 0) == (pass == 1) { continue; }
@@ -375,7 +372,16 @@ fn aes_hunt(enc: &[u8], blobs: &[(String, Vec<u8>)], pass: usize, prog: &dyn Fn(
                             }
                         }
                     }
-                });
+        };
+        // WebAssembly has no threads: scan the blob in place.
+        #[cfg(target_arch = "wasm32")]
+        { let _ = chunk; work(0, blob.len()); }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|s| {
+            let mut start = 0;
+            while start < blob.len() {
+                let end = (start + chunk).min(blob.len());
+                s.spawn(move || work(start, end));
                 start = end;
             }
         });

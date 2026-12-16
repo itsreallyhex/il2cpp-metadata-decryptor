@@ -1,0 +1,38 @@
+name: Website
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build the WebAssembly engine
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.100 --locked
+          cd web
+          cargo build --release --lib --target wasm32-unknown-unknown
+          wasm-bindgen --target no-modules --out-dir ../site/pkg target/wasm32-unknown-unknown/release/metadata_decryptor_web.wasm
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

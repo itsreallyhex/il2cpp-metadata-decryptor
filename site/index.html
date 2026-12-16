@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metadata Decryptor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Metadata <span class="accent">Decryptor</span></h1>
+    <p class="sub">Decrypt a protected Unity IL2CPP <code>global-metadata.dat</code>, edit its strings and encrypt it again. Everything runs in your browser; the APK is never uploaded.</p>
+  </header>
+
+  <section id="drop" class="card drop" tabindex="0">
+    <input type="file" id="pick" accept=".apk,.zip" hidden>
+    <div class="drop-icon">⤓</div>
+    <div class="drop-title">Drop an APK here</div>
+    <div class="muted">or click to choose one</div>
+  </section>
+
+  <section id="work" class="card" hidden>
+    <div class="row between"><b id="work-name"></b><span class="muted" id="work-pct"></span></div>
+    <div class="bar"><div id="work-bar"></div></div>
+    <div class="muted" id="work-text"></div>
+  </section>
+
+  <section id="err" class="card error" hidden></section>
+
+  <section id="result" class="card" hidden>
+    <div class="row between wrap">
+      <div>
+        <div class="label">Decrypted</div>
+        <b id="res-name"></b>
+        <div class="muted" id="res-how"></div>
+      </div>
+      <div class="row gap">
+        <button id="dl-dec" class="btn">Download decrypted</button>
+        <button id="again" class="btn ghost">Open another</button>
+      </div>
+    </div>
+    <div class="stats" id="res-stats"></div>
+  </section>
+
+  <section id="editor" class="card" hidden>
+    <div class="row between wrap">
+      <div><div class="label">String editor</div><span class="muted" id="ed-count"></span></div>
+      <div class="pills"><button class="pill on" data-f="all">All</button><button class="pill" data-f="edited">Edited <span id="ed-n">0</span></button></div>
+    </div>
+    <input id="search" class="search" placeholder="Search strings…" autocomplete="off" spellcheck="false">
+    <div class="muted small">Line breaks and tabs show as <code>\n</code> and <code>\t</code>; type <code>\\</code> for a backslash. Strings may get longer or shorter.</div>
+    <div id="list" class="list"></div>
+    <div id="more" class="muted small center"></div>
+  </section>
+
+  <section id="build" class="card" hidden>
+    <div class="row between wrap">
+      <div>
+        <div class="label">Re-encrypt</div>
+        <div class="muted" id="build-note">Writes a <code>global-metadata.dat</code> the game can load, in its own protected format.</div>
+      </div>
+      <button id="do-build" class="btn">Re-encrypt</button>
+    </div>
+    <div id="build-out" hidden>
+      <div class="ok" id="build-report"></div>
+      <div class="row gap wrap">
+        <button id="dl-enc" class="btn">Download re-encrypted</button>
+        <button id="dl-edec" class="btn ghost">Download edited (decrypted)</button>
+      </div>
+      <div class="muted small">Put it back at <code>assets/bin/Data/Managed/Metadata/global-metadata.dat</code> in the APK, then zipalign and sign the APK again (for example with uber-apk-signer).</div>
+    </div>
+  </section>
+
+  <footer class="muted small">Made by <span class="accent">Stripes</span> · <a href="https://github.com/stripesvr/il2cpp-metadata-decryptor">Source on GitHub</a> · Open Source The World</footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

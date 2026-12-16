@@ -563,7 +563,7 @@ fn metadata_version(unity: Option<&str>, ntab: usize) -> i32 {
     }
 }
 
-fn find_unity_version(z: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
+fn find_unity_version<R: std::io::Read + std::io::Seek>(z: &mut zip::ZipArchive<R>) -> Option<String> {
     let d = read_entry(z, "assets/bin/Data/globalgamemanagers").ok()?;
     let head = &d[..d.len().min(4096)];
     let mut i = 0;
@@ -583,7 +583,7 @@ fn find_unity_version(z: &mut zip::ZipArchive<std::fs::File>) -> Option<String> 
 
 // --------------------------------------------------------------- driver ----
 
-fn read_entry(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Vec<u8>, String> {
+fn read_entry<R: std::io::Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
     let mut f = z.by_name(name).map_err(|_| {
         if name == META_PATH {
             "This APK has no global-metadata.dat, so it probably isn't an IL2CPP game.".to_string()
@@ -596,7 +596,37 @@ fn read_entry(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Vec<
     Ok(v)
 }
 
-fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<Vec<u8>, String> {
+fn native_decrypt<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<Vec<u8>, String> {
+    native_decrypt_map(zip, enc, unity_version, prog).map(|(o, _)| o)
+}
+
+/// One table of the protected file, in standard order.
+#[derive(Clone)]
+pub struct EncTable {
+    /// offset of the table in the protected file
+    pub off: usize,
+    pub size: usize,
+    pub count: u32,
+    /// (seed, S-box) when the table is encrypted
+    pub key: Option<(u64, Vec<u8>)>,
+    /// byte offset of its 12-byte header slot and the offset bias; None for the
+    /// empty typeInlineArrays table the engine adds back
+    pub slot: Option<(usize, i64)>,
+}
+
+/// Everything needed to turn an edited standard file back into the protected one.
+#[derive(Clone)]
+pub struct NativeMap {
+    pub version: i32,
+    pub header_seed: u64,
+    pub header_sbox: Vec<u8>,
+    pub header_len: usize,
+    /// slot order: (count, size, offset) instead of (count, offset, size)
+    pub size_first: bool,
+    pub tables: Vec<EncTable>,
+}
+
+fn native_decrypt_map<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<(Vec<u8>, NativeMap), String> {
     prog(1, 0.16, "Extracting libil2cpp.so");
     let lib = read_entry(zip, LIB_PATH)?;
     let elf = Elf::parse(&lib)?;
@@ -635,7 +665,7 @@ fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_ve
     let mut hdr = enc[..ld.header_len].to_vec();
     keystream_xor(&mut hdr, ld.header_seed, &ld.header_sbox);
 
-    struct T { off: i64, size: usize, count: u32, key: Option<(u64, Vec<u8>)> }
+    struct T { off: i64, size: usize, count: u32, key: Option<(u64, Vec<u8>)>, slot: Option<(usize, i64)> }
     // Slots are 12 bytes: (count, offset, size) or (count, size, offset) depending on build.
     let size_first = ld.sections.first().map(|s| s.size_field < s.off_field).unwrap_or(false);
     let slot = |off_field: u32| -> Result<(u32, i32, i32), String> {
@@ -647,23 +677,24 @@ fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_ve
         let g = |o: usize| i32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
         if size_first { Ok((g(b) as u32, g(b + 8), g(b + 4))) } else { Ok((g(b) as u32, g(b + 4), g(b + 8))) }
     };
+    let slot_base = |off_field: u32| (if size_first { off_field - 8 } else { off_field - 4 }) as usize;
     let mut tabs: Vec<T> = Vec::new();
     for s in &ld.sections {
         if (s.size_field < s.off_field) != size_first || s.size_field.abs_diff(s.off_field) != 4 { return Err("Unrecognised header layout.".into()); }
         let (c, o, z) = slot(s.off_field)?;
-        tabs.push(T { off: o as i64 + s.delta, size: z as usize, count: c, key: Some((s.seed, s.sbox.clone())) });
+        tabs.push(T { off: o as i64 + s.delta, size: z as usize, count: c, key: Some((s.seed, s.sbox.clone())), slot: Some((slot_base(s.off_field), s.delta)) });
     }
     for &(f, d) in &plain {
         if ld.sections.iter().any(|s| s.off_field == f) { continue; }
         let (c, o, z) = slot(f)?;
-        tabs.push(T { off: o as i64 + d, size: z as usize, count: c, key: None });
+        tabs.push(T { off: o as i64 + d, size: z as usize, count: c, key: None, slot: Some((slot_base(f), d)) });
     }
     let version = metadata_version(unity_version.as_deref(), tabs.len());
     // Builds 104-107 have a typeInlineArrays table (after typeDefinitions). When it is empty
     // nothing reads it, so it can't be found in the loader and has to be added back.
     if (104..=107).contains(&version) && tabs.len() == 31 {
         let off = tabs.get(20).map(|t| t.off).unwrap_or(0);
-        tabs.insert(20, T { off, size: 0, count: 0, key: None });
+        tabs.insert(20, T { off, size: 0, count: 0, key: None, slot: None });
     }
     let ntab = tabs.len();
     if !(24..=45).contains(&ntab) {
@@ -712,6 +743,165 @@ fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_ve
         prog(4, 0.70 + 0.2 * (i + 1) as f32 / ntab as f32, "Decrypting the tables");
     }
 
+    let map = NativeMap {
+        version,
+        header_seed: ld.header_seed,
+        header_sbox: ld.header_sbox.clone(),
+        header_len: ld.header_len,
+        size_first,
+        tables: tabs.into_iter().map(|t| EncTable { off: t.off as usize, size: t.size, count: t.count, key: t.key, slot: t.slot }).collect(),
+    };
+    Ok((out, map))
+}
+
+// ---------------------------------------------------------- re-encrypt ----
+
+/// How the metadata in an APK is stored.
+#[derive(Clone)]
+pub enum Scheme {
+    /// already a standard file
+    Plain,
+    /// the xorshift loader this tool reads out of libil2cpp.so
+    Native(NativeMap),
+    /// recovered by a generic attack; can't be written back
+    Fallback(String),
+}
+
+pub struct Analysis {
+    pub encrypted: Vec<u8>,
+    pub standard: Vec<u8>,
+    pub scheme: Scheme,
+    pub unity: Option<String>,
+}
+
+/// Decrypts the metadata of an APK held in memory and remembers how, so it can be re-encrypted.
+pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Result<Analysis, String> {
+    prog(0, 0.0, "Opening the APK");
+    let mut zip = zip::ZipArchive::new(reader).map_err(|_| "That file isn't a valid APK.".to_string())?;
+    prog(1, 0.10, "Extracting global-metadata.dat");
+    let enc = read_entry(&mut zip, META_PATH)?;
+    let unity = find_unity_version(&mut zip);
+    if enc.len() >= 8 && u32::from_le_bytes(enc[..4].try_into().unwrap()) == SANITY {
+        prog(6, 1.0, "Metadata isn't encrypted");
+        return Ok(Analysis { standard: enc.clone(), encrypted: enc, scheme: Scheme::Plain, unity });
+    }
+    match native_decrypt_map(&mut zip, &enc, unity.clone(), prog) {
+        Ok((out, map)) => {
+            prog(6, 1.0, "Finished");
+            Ok(Analysis { encrypted: enc, standard: out, scheme: Scheme::Native(map), unity })
+        }
+        Err(e) => {
+            prog(2, 0.30, "Trying generic methods");
+            let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+            let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+            for n in names {
+                if (n.starts_with("lib/arm64-v8a/") && n.ends_with(".so")) || (n.starts_with("classes") && n.ends_with(".dex")) {
+                    if let Ok(v) = read_entry(&mut zip, &n) { blobs.push((n, v)); }
+                }
+            }
+            match fallback::attack(&enc, &blobs, &|f, t| prog(3, 0.40 + 0.3 * f, t)) {
+                Some((o, how)) => {
+                    prog(6, 1.0, "Finished");
+                    Ok(Analysis { encrypted: enc, standard: o, scheme: Scheme::Fallback(how), unity })
+                }
+                None => Err(format!("{e} Generic XOR, AES and prefix attacks didn't work either.")),
+            }
+        }
+    }
+}
+
+/// Standard header: (offset, size) of table `i`.
+pub fn std_table(std: &[u8], i: usize) -> Option<(usize, usize)> {
+    let version = i32::from_le_bytes(std.get(4..8)?.try_into().ok()?);
+    let stride = if version < 38 { 8 } else { 12 };
+    let p = 8 + stride * i;
+    let o = u32::from_le_bytes(std.get(p..p + 4)?.try_into().ok()?) as usize;
+    let s = u32::from_le_bytes(std.get(p + 4..p + 8)?.try_into().ok()?) as usize;
+    if o + s > std.len() { return None; }
+    Some((o, s))
+}
+
+/// Turns an edited standard file back into the game's protected format.
+/// The inverse of `native_decrypt`: every table is re-XORed with its own keystream,
+/// tables that grew or shrank move the ones after them, and the header slots get
+/// the new offsets (minus their bias) and sizes before the header is re-encrypted.
+/// Decoy slots, gaps and anything outside the tables are kept byte for byte, so an
+/// unedited file comes back identical to the original.
+pub fn reencrypt(orig: &[u8], map: &NativeMap, standard: &[u8]) -> Result<Vec<u8>, String> {
+    let n = map.tables.len();
+    if orig.len() < map.header_len { return Err("The original file is too small.".into()); }
+    let first = map.tables.iter().map(|t| t.off).min().unwrap_or(map.header_len);
+    let mut out = orig[..first].to_vec();
+    let mut hdr = orig[..map.header_len].to_vec();
+    keystream_xor(&mut hdr, map.header_seed, &map.header_sbox);
+    let mut prev_end = first;
+    let mut placed: Vec<(usize, usize)> = Vec::with_capacity(n);
+    for (i, t) in map.tables.iter().enumerate() {
+        let (so, ss) = std_table(standard, i).ok_or("The edited metadata's header is broken.")?;
+        if t.slot.is_none() && ss != 0 { return Err("An added table can't be written back.".into()); }
+        // keep the original gap, then keep the table on the same 4-byte alignment as before
+        if t.off >= prev_end {
+            out.extend_from_slice(&orig[prev_end..t.off]);
+        }
+        while out.len() % 4 != t.off % 4 { out.push(0); }
+        let at = out.len();
+        let mut data = standard[so..so + ss].to_vec();
+        if let Some((seed, sbox)) = &t.key { keystream_xor(&mut data, *seed, sbox); }
+        out.extend_from_slice(&data);
+        placed.push((at, ss));
+        prev_end = prev_end.max(t.off + t.size);
+    }
+    if prev_end < orig.len() { out.extend_from_slice(&orig[prev_end..]); }
+    for (t, &(at, ss)) in map.tables.iter().zip(&placed) {
+        let Some((base, delta)) = t.slot else { continue };
+        let field = (at as i64 - delta) as i32;
+        let (op, sp) = if map.size_first { (base + 8, base + 4) } else { (base + 4, base + 8) };
+        hdr[op..op + 4].copy_from_slice(&field.to_le_bytes());
+        hdr[sp..sp + 4].copy_from_slice(&(ss as i32).to_le_bytes());
+        let _ = t.count; // counts don't change: string edits never add or remove entries
+    }
+    keystream_xor(&mut hdr, map.header_seed, &map.header_sbox);
+    out[..map.header_len].copy_from_slice(&hdr);
+    Ok(out)
+}
+
+/// Re-runs the decryption on a re-encrypted file with the same keys and layout
+/// rules, without the APK: used to check a re-encrypted file before handing it out.
+pub fn redecrypt(enc: &[u8], map: &NativeMap) -> Result<Vec<u8>, String> {
+    if enc.len() < map.header_len { return Err("File too small.".into()); }
+    let mut hdr = enc[..map.header_len].to_vec();
+    keystream_xor(&mut hdr, map.header_seed, &map.header_sbox);
+    let g = |o: usize| i32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+    let classic = map.version < 38;
+    let stride = if classic { 8 } else { 12 };
+    let ntab = map.tables.len();
+    let mut rows: Vec<(i64, usize, u32, &EncTable)> = Vec::new();
+    let mut synth_off = 0i64;
+    for t in &map.tables {
+        match t.slot {
+            Some((base, delta)) => {
+                let (o, s) = if map.size_first { (g(base + 8), g(base + 4)) } else { (g(base + 4), g(base + 8)) };
+                rows.push((o as i64 + delta, s as usize, g(base) as u32, t));
+                synth_off = o as i64 + delta;
+            }
+            None => rows.push((synth_off, 0, 0, t)),
+        }
+    }
+    let mut out = vec![0u8; 8 + stride * ntab];
+    out[..4].copy_from_slice(&SANITY.to_le_bytes());
+    out[4..8].copy_from_slice(&map.version.to_le_bytes());
+    for (i, &(off, size, count, t)) in rows.iter().enumerate() {
+        while out.len() % 4 != 0 { out.push(0); }
+        let at = out.len();
+        if off < 0 || off as usize + size > enc.len() { return Err("A table points outside the file.".into()); }
+        let mut data = enc[off as usize..off as usize + size].to_vec();
+        if let Some((seed, sbox)) = &t.key { keystream_xor(&mut data, *seed, sbox); }
+        out.extend_from_slice(&data);
+        let p = 8 + stride * i;
+        out[p..p + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        out[p + 4..p + 8].copy_from_slice(&(size as u32).to_le_bytes());
+        if !classic { out[p + 8..p + 12].copy_from_slice(&count.to_le_bytes()); }
+    }
     Ok(out)
 }
 
