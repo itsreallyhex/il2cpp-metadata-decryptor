@@ -10,7 +10,7 @@
 
 ## $\color{#FF6A1C}{\textsf{About}}$
 
-$\color{#FF6A1C}{\textsf{Metadata Decryptor}}$ is a Windows app that decrypts a protected Unity IL2CPP `global-metadata.dat` straight from an APK. Drop the APK in, and you get a standard metadata file that Il2CppDumper can read.
+$\color{#FF6A1C}{\textsf{Metadata Decryptor}}$ decrypts a protected Unity IL2CPP `global-metadata.dat` straight from an APK, lets you edit its strings, and encrypts it again so the game can load it. It runs as a **website** (everything happens in your browser, the APK is never uploaded) and as a Windows app.
 
 <p align="center">
   <img src=".github/screenshots.png" alt="The app before and after decrypting an APK" width="760">
@@ -19,12 +19,18 @@ $\color{#FF6A1C}{\textsf{Metadata Decryptor}}$ is a Windows app that decrypts a 
 ## $\color{#FF6A1C}{\textsf{What it does}}$
 
 - $\color{#FF6A1C}{\textsf{Decrypts the metadata}}$ by reading the seeds, S-boxes and offsets out of the game's own `libil2cpp.so`, so no keys are hardcoded
+- $\color{#FF6A1C}{\textsf{Edits string literals}}$ in the browser: search, change, undo; strings may get longer or shorter
+- $\color{#FF6A1C}{\textsf{Re-encrypts}}$ the edited metadata with the game's own keys and layout, then checks it by decrypting it again
 - $\color{#FF6A1C}{\textsf{Dumps the declarations}}$ with a bundled Il2CppDumper: `dump.cs` and the dummy DLLs
 - $\color{#FF6A1C}{\textsf{Rebuilds method bodies}}$ with headless Ghidra, one file per class
 - $\color{#FF6A1C}{\textsf{Falls back}}$ to generic attacks (junk prefix, repeating XOR, AES with a key stored in the APK) when the loader isn't recognised
 - $\color{#FF6A1C}{\textsf{Copies plain metadata}}$ unchanged, so it is safe to run on any APK
 
 ## $\color{#FF6A1C}{\textsf{Getting started}}$
+
+**Website:** open [stripesvr.github.io/il2cpp-metadata-decryptor](https://stripesvr.github.io/il2cpp-metadata-decryptor/), drop an APK, edit strings, press Re-encrypt and download the new `global-metadata.dat`. Put it back at `assets/bin/Data/Managed/Metadata/global-metadata.dat` in the APK, then zipalign and sign the APK again. The website does decrypting, editing and re-encrypting; the C# dump and method bodies need the Windows app.
+
+**Windows app:**
 
 1. Download `MetadataDecryptor.exe` from [Releases](https://github.com/stripesvr/il2cpp-metadata-decryptor/releases).
 2. Run it and drop an APK on the window.
@@ -53,6 +59,8 @@ Only `arm64-v8a` builds are supported. Other Unity versions are mapped but untes
 ```
 cargo build --release
 ```
+
+The website is `site/` plus the same engine compiled to WebAssembly from `web/` (`web/build.ps1`, needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.100). GitHub Actions builds and publishes it to Pages on every push to `main`. `cargo run --release --example roundtrip -- <apk> <out> [find] [replace]` in `web/` tests decrypt, edit and re-encrypt natively.
 
 The source is Rust with egui. [HANDOFF.md](HANDOFF.md) explains the protection scheme and how each stage works. `re/` holds the Python scripts used to work the scheme out, and `translate/` holds an optional script that rewrites the pseudo-code as C# with an LLM.
 

@@ -20,6 +20,257 @@ const LIB_PATH: &str = "lib/arm64-v8a/libil2cpp.so";
 const META_PATH: &str = "assets/bin/Data/Managed/Metadata/global-metadata.dat";
 const SANITY: u32 = 0xFAB1_1BAF;
 
+// --------------------------------------------------------- GillaMetaWrap ----
+//
+// Gilla's newest builds (e.g. Gilla-495984-sealed) wrap global-metadata.dat in an
+// outer "GMW1" container handled at runtime by lib/arm64-v8a/libgmw.so, which binds
+// the key to the APK's signing certificate. Once peeled, the inner bytes are the same
+// xorshift-protected metadata this tool already decrypts, so GMW1 is just an extra
+// layer on top. The whole scheme is standard primitives (HMAC-SHA256 HKDF + chunked
+// ChaCha20-Poly1305); it was recovered from libgmw.so and verified byte-exact.
+//
+//   cert_der  = first X.509 cert in the APK Signature Scheme v2 block (id 0x7109871a)
+//   keyctx    = HKDF(salt = SHA256(cert_der), ikm = VM_SECRET, info "GillaMetaWrap cert-bind v1")
+//   session   = HKDF(salt = header[0x1c..0x34], ikm = keyctx, info "GillaMetaWrap v1")
+//   each 1 MiB chunk: ChaCha20-Poly1305, nonce 00000000|u32le(i)|00000000,
+//                     aad = header[0..52] | u32le(i) | u32le(0); then a final auth-only tag.
+//
+// VM_SECRET is a constant baked into libgmw.so (produced by an obfuscated byte-code VM
+// with no runtime input), recovered once by emulating that code. It is the same for every
+// build that ships this libgmw.so. If a future build changes it, GMW1 decryption will fail
+// with a tag error and the constant must be recovered again.
+pub mod gmw {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::{Aead, Payload}};
+    use std::io::{Read, Seek, SeekFrom};
+
+    pub const MAGIC: &[u8; 4] = b"GMW1";
+    const VM_SECRET: [u8; 32] = [
+        0x1d, 0xc6, 0x04, 0x87, 0xe6, 0xb6, 0x15, 0x57, 0x9b, 0xe9, 0x6b, 0x52, 0xea, 0x3c, 0xd9, 0xfa,
+        0xc6, 0xa1, 0x65, 0xcf, 0x45, 0xd5, 0x18, 0xe9, 0xfb, 0xd4, 0x3e, 0x30, 0x91, 0xec, 0xf4, 0x45,
+    ];
+    const INFO_CERT: &[u8] = b"GillaMetaWrap cert-bind v1";
+    const INFO_FILE: &[u8] = b"GillaMetaWrap v1";
+    const V2_ID: u32 = 0x7109_871a;
+    const V3_ID: u32 = 0xf053_68c0;
+    const HEADER_LEN: usize = 52;
+
+    /// What a GMW1 file needs to be rebuilt: its 52-byte header (which carries the
+    /// per-file salt) and the ChaCha key derived for it.
+    #[derive(Clone)]
+    pub struct Gmw1 {
+        pub header: Vec<u8>,
+        pub session: [u8; 32],
+    }
+
+    fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+        m.update(msg);
+        m.finalize().into_bytes().into()
+    }
+
+    /// HKDF-SHA256 for a single 32-byte output block (L = 32).
+    fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
+        let prk = hmac(salt, ikm);
+        let mut msg = info.to_vec();
+        msg.push(1);
+        hmac(&prk, &msg)
+    }
+
+    fn le_u32(b: &[u8], o: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+    }
+    fn le_u64(b: &[u8], o: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+    }
+
+    pub fn is_wrapped(enc: &[u8]) -> bool {
+        enc.len() >= HEADER_LEN && &enc[..4] == MAGIC
+    }
+
+    /// The first signing certificate (DER) from the APK's v2 (or v3) signing block.
+    pub fn signing_cert<R: Read + Seek>(r: &mut R) -> Result<Vec<u8>, String> {
+        let err = |_| "Couldn't read the APK's signing block.".to_string();
+        let size = r.seek(SeekFrom::End(0)).map_err(err)?;
+        let tail = size.min(65557);
+        r.seek(SeekFrom::Start(size - tail)).map_err(err)?;
+        let mut buf = vec![0u8; tail as usize];
+        r.read_exact(&mut buf).map_err(err)?;
+        let eocd = buf
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .ok_or("No end-of-central-directory record in the APK.")?;
+        let cd_off = le_u32(&buf, eocd + 16).ok_or("Truncated EOCD record.")? as u64;
+        if cd_off < 24 {
+            return Err("This APK has no signing block (unsigned?).".into());
+        }
+        r.seek(SeekFrom::Start(cd_off - 24)).map_err(err)?;
+        let mut foot = [0u8; 24];
+        r.read_exact(&mut foot).map_err(err)?;
+        if &foot[8..24] != b"APK Sig Block 42" {
+            return Err("This APK isn't signed with an APK Signature Scheme v2/v3 block.".into());
+        }
+        let blocksize = le_u64(&foot, 0).unwrap() as usize;
+        if blocksize < 24 || (cd_off as usize) < 8 + blocksize {
+            return Err("The APK signing block is malformed.".into());
+        }
+        let blk_start = cd_off as usize - 8 - blocksize;
+        r.seek(SeekFrom::Start((blk_start + 8) as u64)).map_err(err)?;
+        let mut pairs = vec![0u8; blocksize - 8 - 8 - 16];
+        r.read_exact(&mut pairs).map_err(err)?;
+        // id-value pairs: u64 len, u32 id, value[len-4]
+        let mut p = 0usize;
+        let mut block: Option<&[u8]> = None;
+        while p + 12 <= pairs.len() {
+            let ln = le_u64(&pairs, p).unwrap() as usize;
+            if ln < 4 || p + 8 + ln > pairs.len() {
+                break;
+            }
+            let id = le_u32(&pairs, p + 8).unwrap();
+            if id == V2_ID {
+                block = Some(&pairs[p + 12..p + 8 + ln]);
+                break;
+            }
+            if id == V3_ID && block.is_none() {
+                block = Some(&pairs[p + 12..p + 8 + ln]);
+            }
+            p += 8 + ln;
+        }
+        let blk = block.ok_or("The APK has no v2/v3 signature block.")?;
+        // signers(seq u32) -> signer(u32) -> signed-data(u32) -> digests(seq u32, skip)
+        //   -> certificates(seq u32) -> first cert(u32)
+        let u = |b: &[u8], o: usize| le_u32(b, o).ok_or_else(|| "Malformed signing block.".to_string());
+        let mut o = 0usize;
+        o += 4; // signers sequence length
+        o += 4; // signer length
+        let sd_len = u(blk, o)? as usize;
+        o += 4;
+        let sd = blk.get(o..o + sd_len).ok_or("Malformed signed-data block.")?;
+        let mut oo = 0usize;
+        let dig_len = u(sd, oo)? as usize;
+        oo += 4 + dig_len; // skip digests
+        let _certs_len = u(sd, oo)?;
+        oo += 4;
+        let cert_len = u(sd, oo)? as usize;
+        oo += 4;
+        sd.get(oo..oo + cert_len)
+            .map(|c| c.to_vec())
+            .ok_or_else(|| "Couldn't read the signing certificate.".to_string())
+    }
+
+    fn chunk_size(header: &[u8]) -> usize {
+        le_u32(header, 8).unwrap_or(0) as usize
+    }
+
+    /// Peel the GMW1 container, returning the inner (still xorshift-protected) metadata
+    /// and the info needed to wrap it back up.
+    pub fn unwrap(enc: &[u8], cert: &[u8]) -> Result<(Vec<u8>, Gmw1), String> {
+        if !is_wrapped(enc) {
+            return Err("Not a GMW1 file.".into());
+        }
+        if le_u32(enc, 4).map(|v| v & 0xffff) != Some(1) {
+            return Err("Unsupported GMW1 version.".into());
+        }
+        let csz = chunk_size(enc);
+        let ptsize = le_u64(enc, 12).ok_or("Truncated GMW1 header.")? as usize;
+        let nchunks = le_u32(enc, 20).ok_or("Truncated GMW1 header.")? as usize;
+        if csz == 0 {
+            return Err("GMW1 header has a zero chunk size.".into());
+        }
+        let header = enc[..HEADER_LEN].to_vec();
+        let salt = &header[0x1c..0x34];
+        let cert_hash = {
+            let mut h = Sha256::new();
+            h.update(cert);
+            h.finalize()
+        };
+        let keyctx = hkdf(&cert_hash, &VM_SECRET, INFO_CERT);
+        let session = hkdf(salt, &keyctx, INFO_FILE);
+        let g = Gmw1 { header, session };
+        let out = decrypt_chunks(enc, &g, csz, ptsize, nchunks)?;
+        Ok((out, g))
+    }
+
+    /// Decrypt and authenticate every chunk of a GMW1 file with an already-derived key.
+    fn decrypt_chunks(enc: &[u8], g: &Gmw1, csz: usize, ptsize: usize, nchunks: usize) -> Result<Vec<u8>, String> {
+        let cipher = ChaCha20Poly1305::new_from_slice(&g.session).map_err(|_| "bad key".to_string())?;
+        let mut out = Vec::with_capacity(ptsize);
+        let mut off = HEADER_LEN;
+        let mut done = 0usize;
+        for i in 0..nchunks {
+            let ln = csz.min(ptsize - done);
+            let end = off + ln + 16;
+            let ct = enc.get(off..end).ok_or("GMW1 file is truncated.")?;
+            let mut nonce = [0u8; 12];
+            nonce[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+            let mut aad = g.header.clone();
+            aad.extend_from_slice(&(i as u32).to_le_bytes());
+            aad.extend_from_slice(&0u32.to_le_bytes());
+            let pt = cipher
+                .decrypt(nonce.as_ref().into(), Payload { msg: ct, aad: &aad })
+                .map_err(|_| format!("GMW1 chunk {i} failed to authenticate (wrong signing key, or this build changed the wrap key).") )?;
+            out.extend_from_slice(&pt);
+            off = end;
+            done += ln;
+        }
+        Ok(out)
+    }
+
+    /// Decrypt a GMW1 file with a known key (for verifying a just-built wrap). Reads the
+    /// size and chunk count from the file's own header.
+    pub fn unwrap_with(enc: &[u8], g: &Gmw1) -> Result<Vec<u8>, String> {
+        if !is_wrapped(enc) {
+            return Err("Not a GMW1 file.".into());
+        }
+        let csz = chunk_size(enc);
+        let ptsize = le_u64(enc, 12).ok_or("Truncated GMW1 header.")? as usize;
+        let nchunks = le_u32(enc, 20).ok_or("Truncated GMW1 header.")? as usize;
+        if csz == 0 {
+            return Err("GMW1 header has a zero chunk size.".into());
+        }
+        decrypt_chunks(enc, g, csz, ptsize, nchunks)
+    }
+
+    /// Rebuild a GMW1 file around (possibly edited) inner metadata, reusing the original
+    /// header's salt so the derived key stays valid. Tags and the size/chunk-count fields
+    /// are recomputed for the new length.
+    pub fn wrap(inner: &[u8], g: &Gmw1) -> Result<Vec<u8>, String> {
+        let csz = chunk_size(&g.header);
+        if csz == 0 {
+            return Err("GMW1 header has a zero chunk size.".into());
+        }
+        let nchunks = inner.len().div_ceil(csz);
+        let mut header = g.header.clone();
+        header[12..20].copy_from_slice(&(inner.len() as u64).to_le_bytes());
+        header[20..24].copy_from_slice(&(nchunks as u32).to_le_bytes());
+        let cipher = ChaCha20Poly1305::new_from_slice(&g.session).map_err(|_| "bad key".to_string())?;
+        let mut out = header.clone();
+        let mut done = 0usize;
+        for i in 0..nchunks {
+            let ln = csz.min(inner.len() - done);
+            let mut nonce = [0u8; 12];
+            nonce[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+            let mut aad = header.clone();
+            aad.extend_from_slice(&(i as u32).to_le_bytes());
+            aad.extend_from_slice(&0u32.to_le_bytes());
+            let ct = cipher
+                .encrypt(nonce.as_ref().into(), Payload { msg: &inner[done..done + ln], aad: &aad })
+                .map_err(|_| "GMW1 re-encrypt failed.".to_string())?;
+            out.extend_from_slice(&ct);
+            done += ln;
+        }
+        // final auth-only tag over the header, nonce carrying the chunk count
+        let mut nonce = [0u8; 12];
+        nonce[4..8].copy_from_slice(&(nchunks as u32).to_le_bytes());
+        let tag = cipher
+            .encrypt(nonce.as_ref().into(), Payload { msg: &[], aad: &header })
+            .map_err(|_| "GMW1 re-encrypt failed.".to_string())?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+}
+
 // ---------------------------------------------------------------- ELF ----
 
 struct Elf<'a> {
@@ -563,7 +814,7 @@ fn metadata_version(unity: Option<&str>, ntab: usize) -> i32 {
     }
 }
 
-fn find_unity_version(z: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
+fn find_unity_version<R: std::io::Read + std::io::Seek>(z: &mut zip::ZipArchive<R>) -> Option<String> {
     let d = read_entry(z, "assets/bin/Data/globalgamemanagers").ok()?;
     let head = &d[..d.len().min(4096)];
     let mut i = 0;
@@ -583,7 +834,7 @@ fn find_unity_version(z: &mut zip::ZipArchive<std::fs::File>) -> Option<String> 
 
 // --------------------------------------------------------------- driver ----
 
-fn read_entry(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Vec<u8>, String> {
+fn read_entry<R: std::io::Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
     let mut f = z.by_name(name).map_err(|_| {
         if name == META_PATH {
             "This APK has no global-metadata.dat, so it probably isn't an IL2CPP game.".to_string()
@@ -596,7 +847,37 @@ fn read_entry(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Vec<
     Ok(v)
 }
 
-fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<Vec<u8>, String> {
+fn native_decrypt<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<Vec<u8>, String> {
+    native_decrypt_map(zip, enc, unity_version, prog).map(|(o, _)| o)
+}
+
+/// One table of the protected file, in standard order.
+#[derive(Clone)]
+pub struct EncTable {
+    /// offset of the table in the protected file
+    pub off: usize,
+    pub size: usize,
+    pub count: u32,
+    /// (seed, S-box) when the table is encrypted
+    pub key: Option<(u64, Vec<u8>)>,
+    /// byte offset of its 12-byte header slot and the offset bias; None for the
+    /// empty typeInlineArrays table the engine adds back
+    pub slot: Option<(usize, i64)>,
+}
+
+/// Everything needed to turn an edited standard file back into the protected one.
+#[derive(Clone)]
+pub struct NativeMap {
+    pub version: i32,
+    pub header_seed: u64,
+    pub header_sbox: Vec<u8>,
+    pub header_len: usize,
+    /// byte positions of (count, offset, size) inside each 12-byte header slot
+    pub pos: (usize, usize, usize),
+    pub tables: Vec<EncTable>,
+}
+
+fn native_decrypt_map<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, enc: &[u8], unity_version: Option<String>, prog: Prog) -> Result<(Vec<u8>, NativeMap), String> {
     prog(1, 0.16, "Extracting libil2cpp.so");
     let lib = read_entry(zip, LIB_PATH)?;
     let elf = Elf::parse(&lib)?;
@@ -635,35 +916,42 @@ fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_ve
     let mut hdr = enc[..ld.header_len].to_vec();
     keystream_xor(&mut hdr, ld.header_seed, &ld.header_sbox);
 
-    struct T { off: i64, size: usize, count: u32, key: Option<(u64, Vec<u8>)> }
-    // Slots are 12 bytes: (count, offset, size) or (count, size, offset) depending on build.
-    let size_first = ld.sections.first().map(|s| s.size_field < s.off_field).unwrap_or(false);
+    struct T { off: i64, size: usize, count: u32, key: Option<(u64, Vec<u8>)>, slot: Option<(usize, i64)> }
+    // Slots are 12 bytes holding count, offset and size; the order differs per build
+    // ((count, offset, size), (count, size, offset), (size, count, offset), ...), so it is
+    // read from the loader: where it loads the offset and the size of each encrypted table.
+    let Some(first) = ld.sections.first() else { return Err("Unrecognised header layout (no encrypted tables).".into()) };
+    let (po, ps) = ((first.off_field % 12) as usize, (first.size_field % 12) as usize);
+    if po % 4 != 0 || ps % 4 != 0 || po == ps || first.off_field / 12 != first.size_field / 12 {
+        return Err("Unrecognised header layout.".into());
+    }
+    let pos = (12 - po - ps, po, ps);
+    let slot_base = |off_field: u32| (off_field / 12 * 12) as usize;
     let slot = |off_field: u32| -> Result<(u32, i32, i32), String> {
-        let b = if size_first { off_field.checked_sub(8) } else { off_field.checked_sub(4) };
-        let Some(b) = b.map(|b| b as usize) else { return Err("Unrecognised header layout.".into()) };
-        if b % 12 != 0 || b + 12 > hdr.len() {
+        let b = slot_base(off_field);
+        if off_field as usize % 12 != po || b + 12 > hdr.len() {
             return Err("Unrecognised header layout.".into());
         }
         let g = |o: usize| i32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
-        if size_first { Ok((g(b) as u32, g(b + 8), g(b + 4))) } else { Ok((g(b) as u32, g(b + 4), g(b + 8))) }
+        Ok((g(b + pos.0) as u32, g(b + pos.1), g(b + pos.2)))
     };
     let mut tabs: Vec<T> = Vec::new();
     for s in &ld.sections {
-        if (s.size_field < s.off_field) != size_first || s.size_field.abs_diff(s.off_field) != 4 { return Err("Unrecognised header layout.".into()); }
+        if s.off_field / 12 != s.size_field / 12 || (s.size_field % 12) as usize != ps { return Err("Unrecognised header layout.".into()); }
         let (c, o, z) = slot(s.off_field)?;
-        tabs.push(T { off: o as i64 + s.delta, size: z as usize, count: c, key: Some((s.seed, s.sbox.clone())) });
+        tabs.push(T { off: o as i64 + s.delta, size: z as usize, count: c, key: Some((s.seed, s.sbox.clone())), slot: Some((slot_base(s.off_field), s.delta)) });
     }
     for &(f, d) in &plain {
         if ld.sections.iter().any(|s| s.off_field == f) { continue; }
         let (c, o, z) = slot(f)?;
-        tabs.push(T { off: o as i64 + d, size: z as usize, count: c, key: None });
+        tabs.push(T { off: o as i64 + d, size: z as usize, count: c, key: None, slot: Some((slot_base(f), d)) });
     }
     let version = metadata_version(unity_version.as_deref(), tabs.len());
     // Builds 104-107 have a typeInlineArrays table (after typeDefinitions). When it is empty
     // nothing reads it, so it can't be found in the loader and has to be added back.
     if (104..=107).contains(&version) && tabs.len() == 31 {
         let off = tabs.get(20).map(|t| t.off).unwrap_or(0);
-        tabs.insert(20, T { off, size: 0, count: 0, key: None });
+        tabs.insert(20, T { off, size: 0, count: 0, key: None, slot: None });
     }
     let ntab = tabs.len();
     if !(24..=45).contains(&ntab) {
@@ -712,6 +1000,209 @@ fn native_decrypt(zip: &mut zip::ZipArchive<std::fs::File>, enc: &[u8], unity_ve
         prog(4, 0.70 + 0.2 * (i + 1) as f32 / ntab as f32, "Decrypting the tables");
     }
 
+    let map = NativeMap {
+        version,
+        header_seed: ld.header_seed,
+        header_sbox: ld.header_sbox.clone(),
+        header_len: ld.header_len,
+        pos,
+        tables: tabs.into_iter().map(|t| EncTable { off: t.off as usize, size: t.size, count: t.count, key: t.key, slot: t.slot }).collect(),
+    };
+    Ok((out, map))
+}
+
+// ---------------------------------------------------------- re-encrypt ----
+
+/// How the metadata in an APK is stored.
+#[derive(Clone)]
+pub enum Scheme {
+    /// already a standard file
+    Plain,
+    /// the xorshift loader this tool reads out of libil2cpp.so
+    Native(NativeMap),
+    /// recovered by a generic attack; can't be written back
+    Fallback(String),
+}
+
+pub struct Analysis {
+    /// the inner metadata as stored (after any GMW1 unwrap): what `reencrypt` works against
+    pub encrypted: Vec<u8>,
+    pub standard: Vec<u8>,
+    pub scheme: Scheme,
+    pub unity: Option<String>,
+    /// present when the APK wrapped the metadata in a GMW1 container; the rebuilt inner
+    /// bytes must be re-wrapped with `engine::gmw::wrap` before they go back in the APK
+    pub gmw: Option<gmw::Gmw1>,
+}
+
+/// Decrypts the metadata of an APK held in memory and remembers how, so it can be re-encrypted.
+pub fn analyze<R: std::io::Read + std::io::Seek>(reader: R, prog: Prog) -> Result<Analysis, String> {
+    prog(0, 0.0, "Opening the APK");
+    let mut zip = zip::ZipArchive::new(reader).map_err(|_| "That file isn't a valid APK.".to_string())?;
+    prog(1, 0.10, "Extracting global-metadata.dat");
+    let enc = read_entry(&mut zip, META_PATH)?;
+    let unity = find_unity_version(&mut zip);
+    if enc.len() >= 8 && u32::from_le_bytes(enc[..4].try_into().unwrap()) == SANITY {
+        prog(6, 1.0, "Metadata isn't encrypted");
+        return Ok(Analysis { standard: enc.clone(), encrypted: enc, scheme: Scheme::Plain, unity, gmw: None });
+    }
+    // GillaMetaWrap ("GMW1"): an outer container keyed to the APK's signing certificate.
+    // Peel it to the inner metadata (which is the ordinary xorshift-protected file), remember
+    // the wrapping so the result can be re-wrapped, and carry on as usual.
+    if gmw::is_wrapped(&enc) {
+        prog(1, 0.12, "Unwrapping GillaMetaWrap (GMW1)");
+        let mut reader = zip.into_inner();
+        let cert = gmw::signing_cert(&mut reader)?;
+        let (inner, g) = gmw::unwrap(&enc, &cert)?;
+        let mut zip = zip::ZipArchive::new(reader).map_err(|_| "That file isn't a valid APK.".to_string())?;
+        if inner.len() >= 8 && u32::from_le_bytes(inner[..4].try_into().unwrap()) == SANITY {
+            prog(6, 1.0, "Finished");
+            return Ok(Analysis { standard: inner.clone(), encrypted: inner, scheme: Scheme::Plain, unity, gmw: Some(g) });
+        }
+        return match native_decrypt_map(&mut zip, &inner, unity.clone(), prog) {
+            Ok((out, map)) => {
+                prog(6, 1.0, "Finished");
+                Ok(Analysis { encrypted: inner, standard: out, scheme: Scheme::Native(map), unity, gmw: Some(g) })
+            }
+            Err(e) => Err(format!("Unwrapped the GMW1 container, but the inner metadata uses a protection this tool doesn't know: {e}")),
+        };
+    }
+    // Any other custom runtime wrapper (its own ASCII tag at the start) is unwrapped in memory,
+    // not from the file, so neither the native loader nor the generic attacks can touch it. Stop
+    // here rather than reading the whole libil2cpp.so and grinding through every library.
+    if let Some(tag) = wrapper_tag(&enc) {
+        return Err(format!("This APK uses a custom metadata wrapper ({tag}) that this tool doesn't know; it's unwrapped at runtime, so it can't be decrypted from the file alone."));
+    }
+    match native_decrypt_map(&mut zip, &enc, unity.clone(), prog) {
+        Ok((out, map)) => {
+            prog(6, 1.0, "Finished");
+            Ok(Analysis { encrypted: enc, standard: out, scheme: Scheme::Native(map), unity, gmw: None })
+        }
+        Err(e) => {
+            prog(2, 0.30, "Trying generic methods");
+            let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+            let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+            for n in names {
+                if (n.starts_with("lib/arm64-v8a/") && n.ends_with(".so")) || (n.starts_with("classes") && n.ends_with(".dex")) {
+                    if let Ok(v) = read_entry(&mut zip, &n) { blobs.push((n, v)); }
+                }
+            }
+            match fallback::attack(&enc, &blobs, &|f, t| prog(3, 0.40 + 0.3 * f, t)) {
+                Some((o, how)) => {
+                    prog(6, 1.0, "Finished");
+                    Ok(Analysis { encrypted: enc, standard: o, scheme: Scheme::Fallback(how), unity, gmw: None })
+                }
+                None => Err(format!("{e} Generic XOR, AES and prefix attacks didn't work either.")),
+            }
+        }
+    }
+}
+
+/// If the metadata begins with a short printable-ASCII tag (a custom wrapper's magic,
+/// e.g. "GMW1") rather than raw-looking ciphertext, return that tag. Real encrypted
+/// metadata starts with high-entropy bytes, not letters and digits.
+fn wrapper_tag(enc: &[u8]) -> Option<String> {
+    let head = enc.get(..4)?;
+    let printable = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if head.iter().all(|&b| printable(b)) && head.iter().any(|b| b.is_ascii_alphabetic()) {
+        Some(head.iter().map(|&b| b as char).collect())
+    } else {
+        None
+    }
+}
+
+/// Standard header: (offset, size) of table `i`.
+pub fn std_table(std: &[u8], i: usize) -> Option<(usize, usize)> {
+    let version = i32::from_le_bytes(std.get(4..8)?.try_into().ok()?);
+    let stride = if version < 38 { 8 } else { 12 };
+    let p = 8 + stride * i;
+    let o = u32::from_le_bytes(std.get(p..p + 4)?.try_into().ok()?) as usize;
+    let s = u32::from_le_bytes(std.get(p + 4..p + 8)?.try_into().ok()?) as usize;
+    if o + s > std.len() { return None; }
+    Some((o, s))
+}
+
+/// Turns an edited standard file back into the game's protected format.
+/// The inverse of `native_decrypt`: every table is re-XORed with its own keystream,
+/// tables that grew or shrank move the ones after them, and the header slots get
+/// the new offsets (minus their bias) and sizes before the header is re-encrypted.
+/// Decoy slots, gaps and anything outside the tables are kept byte for byte, so an
+/// unedited file comes back identical to the original.
+pub fn reencrypt(orig: &[u8], map: &NativeMap, standard: &[u8]) -> Result<Vec<u8>, String> {
+    let n = map.tables.len();
+    if orig.len() < map.header_len { return Err("The original file is too small.".into()); }
+    let first = map.tables.iter().map(|t| t.off).min().unwrap_or(map.header_len);
+    let mut out = orig[..first].to_vec();
+    let mut hdr = orig[..map.header_len].to_vec();
+    keystream_xor(&mut hdr, map.header_seed, &map.header_sbox);
+    let mut prev_end = first;
+    let mut placed: Vec<(usize, usize)> = Vec::with_capacity(n);
+    for (i, t) in map.tables.iter().enumerate() {
+        let (so, ss) = std_table(standard, i).ok_or("The edited metadata's header is broken.")?;
+        if t.slot.is_none() && ss != 0 { return Err("An added table can't be written back.".into()); }
+        // keep the original gap, then keep the table on the same 4-byte alignment as before
+        if t.off >= prev_end {
+            out.extend_from_slice(&orig[prev_end..t.off]);
+        }
+        while out.len() % 4 != t.off % 4 { out.push(0); }
+        let at = out.len();
+        let mut data = standard[so..so + ss].to_vec();
+        if let Some((seed, sbox)) = &t.key { keystream_xor(&mut data, *seed, sbox); }
+        out.extend_from_slice(&data);
+        placed.push((at, ss));
+        prev_end = prev_end.max(t.off + t.size);
+    }
+    if prev_end < orig.len() { out.extend_from_slice(&orig[prev_end..]); }
+    for (t, &(at, ss)) in map.tables.iter().zip(&placed) {
+        let Some((base, delta)) = t.slot else { continue };
+        let field = (at as i64 - delta) as i32;
+        let (op, sp) = (base + map.pos.1, base + map.pos.2);
+        hdr[op..op + 4].copy_from_slice(&field.to_le_bytes());
+        hdr[sp..sp + 4].copy_from_slice(&(ss as i32).to_le_bytes());
+        let _ = t.count; // counts don't change: string edits never add or remove entries
+    }
+    keystream_xor(&mut hdr, map.header_seed, &map.header_sbox);
+    out[..map.header_len].copy_from_slice(&hdr);
+    Ok(out)
+}
+
+/// Re-runs the decryption on a re-encrypted file with the same keys and layout
+/// rules, without the APK: used to check a re-encrypted file before handing it out.
+pub fn redecrypt(enc: &[u8], map: &NativeMap) -> Result<Vec<u8>, String> {
+    if enc.len() < map.header_len { return Err("File too small.".into()); }
+    let mut hdr = enc[..map.header_len].to_vec();
+    keystream_xor(&mut hdr, map.header_seed, &map.header_sbox);
+    let g = |o: usize| i32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+    let classic = map.version < 38;
+    let stride = if classic { 8 } else { 12 };
+    let ntab = map.tables.len();
+    let mut rows: Vec<(i64, usize, u32, &EncTable)> = Vec::new();
+    let mut synth_off = 0i64;
+    for t in &map.tables {
+        match t.slot {
+            Some((base, delta)) => {
+                let (o, s) = (g(base + map.pos.1), g(base + map.pos.2));
+                rows.push((o as i64 + delta, s as usize, g(base + map.pos.0) as u32, t));
+                synth_off = o as i64 + delta;
+            }
+            None => rows.push((synth_off, 0, 0, t)),
+        }
+    }
+    let mut out = vec![0u8; 8 + stride * ntab];
+    out[..4].copy_from_slice(&SANITY.to_le_bytes());
+    out[4..8].copy_from_slice(&map.version.to_le_bytes());
+    for (i, &(off, size, count, t)) in rows.iter().enumerate() {
+        while out.len() % 4 != 0 { out.push(0); }
+        let at = out.len();
+        if off < 0 || off as usize + size > enc.len() { return Err("A table points outside the file.".into()); }
+        let mut data = enc[off as usize..off as usize + size].to_vec();
+        if let Some((seed, sbox)) = &t.key { keystream_xor(&mut data, *seed, sbox); }
+        out.extend_from_slice(&data);
+        let p = 8 + stride * i;
+        out[p..p + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        out[p + 4..p + 8].copy_from_slice(&(size as u32).to_le_bytes());
+        if !classic { out[p + 8..p + 12].copy_from_slice(&count.to_le_bytes()); }
+    }
     Ok(out)
 }
 

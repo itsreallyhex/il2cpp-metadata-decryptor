@@ -14,6 +14,9 @@ rfd = "0.15"
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 aes = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

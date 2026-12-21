@@ -4,3 +4,5 @@ w472/
 re/work/
 /MetadataDecryptor.exe
 __pycache__/
+site/pkg/
+web/target/
